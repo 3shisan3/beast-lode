@@ -1,0 +1,17 @@
+{
+  "name": "beast-lode",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "巨骨猎场 — 原创俯视视角狩猎撤离游戏",
+  "scripts": {
+    "dev": "vite --open /dev.html",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.3",
+    "vite": "^6.2.0"
+  }
+}
