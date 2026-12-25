@@ -212,6 +212,7 @@ def play_touch_full_match(page, shot_mid=None, shot_end=None, max_cycles=260):
 
     st_final = get_state()
     if shot_end:
+        page.wait_for_timeout(220)
         page.screenshot(path=str(shot_end))
     return st_final
 

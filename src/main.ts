@@ -12,7 +12,7 @@ import {
 } from './storage';
 import type { HudSnapshot } from './types';
 
-export const APP_VERSION = '0.3.0-p2';
+export const APP_VERSION = '1.0.0';
 
 async function bootstrap(): Promise<void> {
   const root = document.getElementById('app');

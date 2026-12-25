@@ -330,8 +330,8 @@ body {
   align-items: center;
   justify-content: center;
   padding: 12px;
-  background: radial-gradient(circle at 50% 25%, rgba(30, 41, 59, 0.82), rgba(9, 13, 21, 0.95));
-  animation: fadeIn 0.18s ease-out;
+  background: radial-gradient(circle at 50% 25%, rgba(30, 41, 59, 0.84), rgba(9, 13, 21, 0.96));
+  animation: fadeIn 0.12s ease-out;
 }
 
 .overlay.hidden {
