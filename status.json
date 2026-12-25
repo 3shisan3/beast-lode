@@ -1,18 +1,23 @@
 {
   "id": "beast-lode",
   "name": "巨骨猎场",
-  "phase": "P2",
-  "milestone": "已完成 P0 可玩骨架(#1-5) 与 P1 完整循环(#1-5)，v0.2.0-p1（内容提交 e038f29，线上 200 sha256:e7ad2c8c782f8a4a）；待 P2 打磨与移动端",
+  "phase": "done",
+  "milestone": "已完成 P0-P3 全部交付物并正式发布 v1.0.0（内容提交 9cf8a60，P2 提交 1de7e40；线上 200 sha256:4e4e77f24bc3f810）；桌面/390x844/844x390 线上实测完整一局全绿(60fps、0错、0溢出、0外链)；运行时体量 1.28MB 复判 B 轨，已归档",
   "repo": "https://github.com/3shisan3/beast-lode",
   "url": "https://3shisan3.github.io/beast-lode/",
   "deploy_status": "ok",
-  "version": "0.2.0-p1",
+  "version": "1.0.0",
   "p0_commit": "a62524f",
-  "content_commit": "e038f29",
-  "next_step": "P2 交付物1：触屏全量交互（390×844 竖屏与 844×390 横屏完整打完一局）与 P2 #2-5 性能动效边界加固",
+  "p2_commit": "1de7e40",
+  "content_commit": "9cf8a60",
+  "next_step": "进入维护模式；公开入口交 23:20 托管班按 ops/LOBBY-LINKS.md 核验上线直达",
   "blocked": false,
   "blocked_reason": "",
-  "updated_at": "2026-12-25T21:58:15+08:00",
+  "updated_at": "2026-12-26T00:56:15+08:00",
   "workload": "L",
-  "lane_reason": "命中 0.0 第3条（实测复用 126 个 CC0 素材合计 1.12MB>300KB，按地貌分包懒加载）与第4条（运行时总量约 1.20MB>1MB）；详见 PLAN.md 与 LICENSES.md"
+  "lane_reason": "终局实测（排除 docs/ 宣传图）assets=1,176,698 B(126个CC0文件,1.12MB>300KB，按地貌分包懒加载)+code=162,056 B，runtime_total=1,338,754 B(1.28MB>1MB)，复判命中 0.0 第3+第4条，确认 B 轨；详见 PLAN.md 与 LICENSES.md",
+  "maintenance": {
+    "last_check": "2026-12-26",
+    "next_review": "2027-01-25"
+  }
 }

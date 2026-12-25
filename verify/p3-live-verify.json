@@ -1,0 +1,63 @@
+{
+  "mode": "p3-live",
+  "url": "https://3shisan3.github.io/beast-lode/?v=1798217703",
+  "checks": {
+    "visible_version": "v1.0.0",
+    "title_visible": true,
+    "first_run_guide_shown": true,
+    "live_guide_visible": true,
+    "desktop_hunt": {
+      "score": 2268,
+      "partsBroken": 3,
+      "partsCollected": 4,
+      "victoryPhase": "victory",
+      "victoryScore": 4412,
+      "playSeconds": 13.1,
+      "perf": {
+        "fps": 60,
+        "avgFrameMs": 16.7,
+        "maxFrameMs": 16.8,
+        "longFrames": 0,
+        "samples": 120
+      }
+    },
+    "live_guide_dismissed": true,
+    "edge_hardening": "PASS",
+    "mobile_390x844": {
+      "scrollWidth": 390,
+      "innerWidth": 390,
+      "overflowPass": true,
+      "phase": "victory",
+      "score": 5032,
+      "partsCollected": 4,
+      "viewScale": 0.68,
+      "perf": {
+        "fps": 60,
+        "avgFrameMs": 16.7,
+        "maxFrameMs": 16.8,
+        "longFrames": 0,
+        "samples": 120
+      }
+    },
+    "mobile_844x390": {
+      "scrollWidth": 844,
+      "innerWidth": 844,
+      "overflowPass": true,
+      "phase": "victory",
+      "score": 4484,
+      "partsCollected": 4,
+      "viewScale": 0.83,
+      "perf": {
+        "fps": 60,
+        "avgFrameMs": 16.7,
+        "maxFrameMs": 16.8,
+        "longFrames": 0,
+        "samples": 120
+      }
+    },
+    "best_score_persisted": 5032
+  },
+  "console_errors": [],
+  "external_requests": [],
+  "passed": true
+}
