@@ -1,18 +1,23 @@
 import { AssetStore } from './assets';
 import { STAGES } from './stages';
 import type {
+  Afterimage,
+  AimMode,
   ArmorPartState,
   BeastState,
   EscortDrone,
   FailReason,
   FloatingText,
   GamePhase,
+  GuideHint,
   HudSnapshot,
   LootItem,
   Obstacle,
   Particle,
+  PerfStats,
   PlayerState,
   Projectile,
+  Shockwave,
   StageConfig,
 } from './types';
 
@@ -25,6 +30,11 @@ const NOOP_AUDIO: AudioHook = {
 };
 
 const TILE_SIZE = 64;
+const MAX_PARTICLES = 220;
+const MAX_TEXTS = 32;
+const MAX_SHOCKWAVES = 18;
+const MAX_AFTERIMAGES = 14;
+const COMBO_WINDOW = 3.6;
 
 function clamp(v: number, min: number, max: number): number {
   return v < min ? min : v > max ? max : v;
@@ -41,6 +51,14 @@ function angleDiff(a: number, b: number): number {
   return d;
 }
 
+interface LockTarget {
+  x: number;
+  y: number;
+  radius: number;
+  name: string;
+  isArmor: boolean;
+}
+
 export class GameEngine {
   private canvas: HTMLCanvasElement;
   private ctx: CanvasRenderingContext2D;
@@ -51,6 +69,7 @@ export class GameEngine {
   private terrainCanvas: HTMLCanvasElement | null = null;
   private stage: StageConfig = STAGES[0];
   private stageIndex = 0;
+  private stageRequestToken = 0;
 
   private phase: GamePhase = 'title';
   private failReason: FailReason = null;
@@ -62,6 +81,8 @@ export class GameEngine {
   private projectiles: Projectile[] = [];
   private loot: LootItem[] = [];
   private particles: Particle[] = [];
+  private shockwaves: Shockwave[] = [];
+  private afterimages: Afterimage[] = [];
   private texts: FloatingText[] = [];
 
   private score = 0;
@@ -75,6 +96,13 @@ export class GameEngine {
   private statusBanner = '';
   private statusBannerTimer = 0;
 
+  // P2 VFX & Combat Feedback
+  private comboCount = 0;
+  private comboTimer = 0;
+  private damageVignette = 0;
+  private stageIntroTimer = 0;
+  private lockedTarget: LockTarget | null = null;
+
   private camX = 0;
   private camY = 0;
   private shakeTimer = 0;
@@ -84,11 +112,13 @@ export class GameEngine {
   private nextEntityId = 1;
   private lowTimeWarned = false;
 
-  // Inputs
+  // Inputs & Multi-modal arbitration
   private keys = new Set<string>();
   private mouseScreenX = 0;
   private mouseScreenY = 0;
-  private mouseActive = false;
+  private lastMouseScreenX = -999;
+  private lastMouseScreenY = -999;
+  private aimMode: AimMode = 'auto';
   private mouseDown = false;
   private touchMoveX = 0;
   private touchMoveY = 0;
@@ -97,12 +127,22 @@ export class GameEngine {
   private touchFiring = false;
   private dashQueued = false;
 
+  // Viewport & Adaptive Camera Scaling
   private rafId = 0;
   private lastFrameTime = 0;
+  private skipNextPerfSample = true;
   private viewWidth = 1280;
   private viewHeight = 720;
+  private viewScale = 1;
+  private worldViewWidth = 1280;
+  private worldViewHeight = 720;
   private dpr = 1;
   private hudEmitAccum = 0;
+
+  // P2 Performance Telemetry (rolling 120-frame window)
+  private frameTimes: number[] = [];
+  private longFrameCount = 0;
+  private maxFrameMs = 0;
 
   constructor(
     canvas: HTMLCanvasElement,
@@ -111,7 +151,7 @@ export class GameEngine {
     audio?: AudioHook
   ) {
     this.canvas = canvas;
-    const ctx = canvas.getContext('2d');
+    const ctx = canvas.getContext('2d', { alpha: false });
     if (!ctx) {
       throw new Error('Canvas 2D context unavailable');
     }
@@ -150,13 +190,60 @@ export class GameEngine {
     return this.bestScore;
   }
 
+  public getPerfStats(): PerfStats {
+    const n = this.frameTimes.length;
+    if (n === 0) {
+      return { fps: 60, avgFrameMs: 16.7, maxFrameMs: 16.7, longFrames: 0, samples: 0 };
+    }
+    let sum = 0;
+    for (let i = 0; i < n; i++) {
+      sum += this.frameTimes[i];
+    }
+    const avg = sum / n;
+    const fps = avg > 0.1 ? Math.min(120, 1000 / avg) : 60;
+    return {
+      fps: Number(fps.toFixed(1)),
+      avgFrameMs: Number(avg.toFixed(1)),
+      maxFrameMs: Number(this.maxFrameMs.toFixed(1)),
+      longFrames: this.longFrameCount,
+      samples: n,
+    };
+  }
+
+  public resetPerfStats(): void {
+    this.frameTimes = [];
+    this.longFrameCount = 0;
+    this.maxFrameMs = 0;
+    this.skipNextPerfSample = true;
+  }
+
   public startLoop(): void {
     if (this.rafId) return;
     this.lastFrameTime = performance.now();
+    this.skipNextPerfSample = true;
     const tick = (now: number) => {
-      const rawDt = (now - this.lastFrameTime) / 1000;
+      const rawMs = now - this.lastFrameTime;
       this.lastFrameTime = now;
-      const dt = clamp(rawDt, 0, 0.05);
+      if (this.phase === 'playing') {
+        if (this.skipNextPerfSample) {
+          this.skipNextPerfSample = false;
+        } else if (rawMs > 0 && rawMs < 250) {
+          this.frameTimes.push(rawMs);
+          if (this.frameTimes.length > 120) {
+            this.frameTimes.shift();
+          }
+          if (rawMs > this.maxFrameMs) {
+            this.maxFrameMs = rawMs;
+          }
+          if (rawMs > 50) {
+            this.longFrameCount += 1;
+          }
+        }
+      } else {
+        this.skipNextPerfSample = true;
+      }
+
+      const dt = clamp(rawMs / 1000, 0, 0.05);
       this.update(dt);
       this.render();
       this.rafId = requestAnimationFrame(tick);
@@ -175,47 +262,73 @@ export class GameEngine {
     const parent = this.canvas.parentElement;
     const rect = parent ? parent.getBoundingClientRect() : this.canvas.getBoundingClientRect();
     this.viewWidth = Math.max(320, Math.floor(rect.width || window.innerWidth));
-    this.viewHeight = Math.max(320, Math.floor(rect.height || window.innerHeight));
+    this.viewHeight = Math.max(300, Math.floor(rect.height || window.innerHeight));
     this.dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+    // Adaptive camera scale: keeps peripheral awareness comfortable on 390x844 and 844x390
+    const sx = this.viewWidth / 620;
+    const sy = this.viewHeight / 470;
+    this.viewScale = clamp(Math.min(1, sx, sy), 0.68, 1);
+    this.worldViewWidth = this.viewWidth / this.viewScale;
+    this.worldViewHeight = this.viewHeight / this.viewScale;
+
     this.canvas.width = Math.floor(this.viewWidth * this.dpr);
     this.canvas.height = Math.floor(this.viewHeight * this.dpr);
     this.canvas.style.width = `${this.viewWidth}px`;
     this.canvas.style.height = `${this.viewHeight}px`;
     this.ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+
+    if (this.player) {
+      this.clampCamera();
+    }
   }
 
-  public async startStage(stageIndex: number, keepScore = false): Promise<void> {
-    const safeIdx = clamp(stageIndex, 0, STAGES.length - 1);
+  public async startStage(stageIndex: number, keepScore = false): Promise<boolean> {
+    const token = ++this.stageRequestToken;
+    const safeIdx = clamp(Math.floor(stageIndex), 0, STAGES.length - 1);
     const targetStage = STAGES[safeIdx];
     await this.assets.loadBiomeBundle(targetStage.biome);
+    // Abort stale async stage load if user clicked again or returned to title
+    if (token !== this.stageRequestToken) {
+      return false;
+    }
     if (!keepScore) {
       this.score = 0;
       this.isNewBest = false;
     }
     this.resetStageState(safeIdx, true);
     this.phase = 'playing';
+    this.stageIntroTimer = 1.9;
+    this.skipNextPerfSample = true;
     this.clearInputs();
-    this.showBanner(`${targetStage.name} — 破甲收集 ${targetStage.targetParts} 零件后撤离`, 3.4);
+    this.showBanner(`${targetStage.name} — 破甲收集 ${targetStage.targetParts} 零件后撤离`, 3.2);
     this.audio.play('ui_confirm');
     this.emitHud();
+    return true;
   }
 
   public restartCurrentRun(): void {
+    // Invalidate any pending async stage switch
+    this.stageRequestToken += 1;
     this.score = 0;
     this.isNewBest = false;
     this.resetStageState(this.stageIndex, true);
     this.phase = 'playing';
+    this.stageIntroTimer = 1.4;
+    this.skipNextPerfSample = true;
     this.clearInputs();
-    this.showBanner(`${this.stage.name} — 重新部署`, 2.6);
+    this.showBanner(`${this.stage.name} — 重新部署`, 2.4);
     this.audio.play('ui_confirm');
     this.emitHud();
   }
 
   public returnToTitle(): void {
+    this.stageRequestToken += 1;
     this.score = 0;
     this.isNewBest = false;
     this.resetStageState(this.stageIndex, false);
     this.phase = 'title';
+    this.stageIntroTimer = 0;
     this.clearInputs();
     this.emitHud();
   }
@@ -232,6 +345,8 @@ export class GameEngine {
     if (this.phase !== 'paused') return;
     this.phase = 'playing';
     this.lastFrameTime = performance.now();
+    this.skipNextPerfSample = true;
+    this.clearInputs();
     this.audio.play('pause_out');
     this.emitHud();
   }
@@ -245,19 +360,35 @@ export class GameEngine {
   }
 
   public setTouchMove(dx: number, dy: number): void {
-    this.touchMoveX = clamp(dx, -1, 1);
-    this.touchMoveY = clamp(dy, -1, 1);
+    const safeX = Number.isFinite(dx) ? clamp(dx, -1, 1) : 0;
+    const safeY = Number.isFinite(dy) ? clamp(dy, -1, 1) : 0;
+    this.touchMoveX = safeX;
+    this.touchMoveY = safeY;
+    if (Math.hypot(safeX, safeY) > 0.08 && this.aimMode === 'mouse') {
+      this.aimMode = 'touch';
+    }
   }
 
   public setTouchFire(active: boolean, aimDx = 0, aimDy = 0): void {
     this.touchFiring = active;
-    if (Math.hypot(aimDx, aimDy) > 0.15) {
-      this.touchAimX = aimDx;
-      this.touchAimY = aimDy;
-    } else if (!active) {
+    if (active) {
+      this.aimMode = 'touch';
+    }
+    if (active && Math.hypot(aimDx, aimDy) > 0.16) {
+      this.touchAimX = clamp(aimDx, -1, 1);
+      this.touchAimY = clamp(aimDy, -1, 1);
+    } else {
       this.touchAimX = 0;
       this.touchAimY = 0;
     }
+  }
+
+  public aimAtScreen(screenX: number, screenY: number): void {
+    if (this.phase !== 'playing') return;
+    const worldX = this.camX + screenX / this.viewScale;
+    const worldY = this.camY + screenY / this.viewScale;
+    this.player.aimAngle = Math.atan2(worldY - this.player.y, worldX - this.player.x);
+    this.aimMode = 'touch';
   }
 
   public triggerDash(): void {
@@ -266,9 +397,15 @@ export class GameEngine {
     }
   }
 
+  public clearAllInputs(): void {
+    this.clearInputs();
+  }
+
   public getDebugSnapshot(): {
     phase: GamePhase;
+    stageIndex: number;
     score: number;
+    bestScore: number;
     stamina: number;
     timeLeft: number;
     partsCollected: number;
@@ -280,10 +417,17 @@ export class GameEngine {
     beastY: number;
     extractX: number;
     extractY: number;
+    comboCount: number;
+    comboMult: number;
+    aimMode: AimMode;
+    viewScale: number;
+    perf: PerfStats;
   } {
     return {
       phase: this.phase,
+      stageIndex: this.stageIndex,
       score: this.score,
+      bestScore: this.bestScore,
       stamina: Math.round(this.player.stamina),
       timeLeft: Number(this.timeLeft.toFixed(1)),
       partsCollected: this.partsCollected,
@@ -295,6 +439,11 @@ export class GameEngine {
       beastY: Math.round(this.beast.y),
       extractX: this.stage.extractZone.x,
       extractY: this.stage.extractZone.y,
+      comboCount: this.comboCount,
+      comboMult: this.getComboMultiplier(),
+      aimMode: this.aimMode,
+      viewScale: Number(this.viewScale.toFixed(2)),
+      perf: this.getPerfStats(),
     };
   }
 
@@ -307,6 +456,18 @@ export class GameEngine {
     this.touchAimY = 0;
     this.touchFiring = false;
     this.dashQueued = false;
+  }
+
+  private getComboMultiplier(): number {
+    if (this.comboCount >= 22) return 2.0;
+    if (this.comboCount >= 12) return 1.5;
+    if (this.comboCount >= 5) return 1.25;
+    return 1.0;
+  }
+
+  private bumpCombo(amount = 1): void {
+    this.comboCount += amount;
+    this.comboTimer = COMBO_WINDOW;
   }
 
   private resetStageState(index: number, rebuildTerrain: boolean): void {
@@ -323,11 +484,17 @@ export class GameEngine {
     this.statusBannerTimer = 0;
     this.shakeTimer = 0;
     this.hitStopTimer = 0;
+    this.comboCount = 0;
+    this.comboTimer = 0;
+    this.damageVignette = 0;
+    this.lockedTarget = null;
 
     this.obstacles = this.stage.obstacles.map((o) => ({ ...o }));
     this.projectiles = [];
     this.loot = [];
     this.particles = [];
+    this.shockwaves = [];
+    this.afterimages = [];
     this.texts = [];
 
     this.player = {
@@ -411,8 +578,8 @@ export class GameEngine {
       });
     }
 
-    this.camX = this.player.x - this.viewWidth * 0.5;
-    this.camY = this.player.y - this.viewHeight * 0.5;
+    this.camX = this.player.x - this.worldViewWidth * 0.5;
+    this.camY = this.player.y - this.worldViewHeight * 0.5;
     this.clampCamera();
 
     if (rebuildTerrain || !this.terrainCanvas) {
@@ -429,12 +596,11 @@ export class GameEngine {
     const octx = off.getContext('2d');
     if (!octx) return;
 
-    // Fallback ground fill before tiles draw
     const bgMap: Record<StageConfig['biome'], string> = {
       rustbone: '#8a4c32',
-      crystal: '#6b4738',
-      scrapyard: '#544a45',
-      frostsalt: '#8eb3b8',
+      crystal: '#4d3a32',
+      scrapyard: '#4b4440',
+      frostsalt: '#86acb3',
     };
     octx.fillStyle = bgMap[this.stage.biome];
     octx.fillRect(0, 0, w, h);
@@ -469,22 +635,20 @@ export class GameEngine {
       }
     }
 
-    // Subtle biome atmosphere tint & arena perimeter danger border
     if (this.stage.biome === 'crystal') {
-      octx.fillStyle = 'rgba(20, 46, 54, 0.24)';
+      octx.fillStyle = 'rgba(20, 46, 54, 0.22)';
       octx.fillRect(0, 0, w, h);
     } else if (this.stage.biome === 'scrapyard') {
-      octx.fillStyle = 'rgba(28, 28, 36, 0.34)';
+      octx.fillStyle = 'rgba(24, 26, 34, 0.30)';
       octx.fillRect(0, 0, w, h);
     } else if (this.stage.biome === 'frostsalt') {
-      octx.fillStyle = 'rgba(20, 35, 52, 0.14)';
+      octx.fillStyle = 'rgba(18, 34, 52, 0.14)';
       octx.fillRect(0, 0, w, h);
     } else {
-      octx.fillStyle = 'rgba(22, 12, 8, 0.16)';
+      octx.fillStyle = 'rgba(22, 12, 8, 0.14)';
       octx.fillRect(0, 0, w, h);
     }
 
-    // Scatter subtle decorative pebbles/cracks on terrain (non-blocking visual detail)
     const pebbleKeys = ['env_03', 'env_17'];
     for (let i = 0; i < 28; i++) {
       const h1 = ((i * 2654435761) ^ (this.stageIndex * 97531)) >>> 0;
@@ -498,8 +662,7 @@ export class GameEngine {
       }
     }
 
-    // Canyon perimeter boundary line
-    octx.strokeStyle = 'rgba(245, 158, 11, 0.42)';
+    octx.strokeStyle = 'rgba(245, 158, 11, 0.45)';
     octx.lineWidth = 4;
     octx.setLineDash([18, 12]);
     octx.strokeRect(20, 20, w - 40, h - 40);
@@ -514,16 +677,17 @@ export class GameEngine {
       if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(code)) {
         e.preventDefault();
       }
-      if (code === 'KeyP' || code === 'Escape') {
-        if (this.phase === 'playing' || this.phase === 'paused') {
-          this.togglePause();
-        }
-        return;
-      }
       if (code === 'ShiftLeft' || code === 'ShiftRight' || code === 'KeyK') {
-        this.dashQueued = true;
+        if (this.phase === 'playing') {
+          this.dashQueued = true;
+        }
       }
-      this.keys.add(code);
+      if (code === 'Space' || code === 'KeyJ') {
+        this.aimMode = 'auto';
+      }
+      if (this.phase === 'playing') {
+        this.keys.add(code);
+      }
     });
 
     window.addEventListener('keyup', (e) => {
@@ -536,9 +700,15 @@ export class GameEngine {
 
     this.canvas.addEventListener('mousemove', (e) => {
       const rect = this.canvas.getBoundingClientRect();
-      this.mouseScreenX = e.clientX - rect.left;
-      this.mouseScreenY = e.clientY - rect.top;
-      this.mouseActive = true;
+      const nx = e.clientX - rect.left;
+      const ny = e.clientY - rect.top;
+      if (Math.hypot(nx - this.lastMouseScreenX, ny - this.lastMouseScreenY) > 4) {
+        this.aimMode = 'mouse';
+        this.lastMouseScreenX = nx;
+        this.lastMouseScreenY = ny;
+      }
+      this.mouseScreenX = nx;
+      this.mouseScreenY = ny;
     });
 
     this.canvas.addEventListener('mousedown', (e) => {
@@ -546,7 +716,9 @@ export class GameEngine {
       const rect = this.canvas.getBoundingClientRect();
       this.mouseScreenX = e.clientX - rect.left;
       this.mouseScreenY = e.clientY - rect.top;
-      this.mouseActive = true;
+      this.lastMouseScreenX = this.mouseScreenX;
+      this.lastMouseScreenY = this.mouseScreenY;
+      this.aimMode = 'mouse';
       if (e.button === 0) {
         this.mouseDown = true;
       } else if (e.button === 2) {
@@ -577,12 +749,30 @@ export class GameEngine {
     }
   }
 
-  private addScore(points: number): void {
-    this.score += points;
+  private addScore(points: number, applyCombo = false): number {
+    const earned = applyCombo ? Math.round(points * this.getComboMultiplier()) : Math.round(points);
+    this.score += earned;
     if (this.score > this.bestScore) {
       this.bestScore = this.score;
       this.isNewBest = true;
     }
+    return earned;
+  }
+
+  private spawnShockwave(x: number, y: number, maxRadius: number, color: string, lineWidth = 4, life = 0.42): void {
+    if (this.shockwaves.length >= MAX_SHOCKWAVES) {
+      this.shockwaves.shift();
+    }
+    this.shockwaves.push({
+      x,
+      y,
+      radius: 10,
+      maxRadius,
+      life,
+      maxLife: life,
+      color,
+      lineWidth,
+    });
   }
 
   private spawnParticles(
@@ -596,7 +786,12 @@ export class GameEngine {
     sizeMax = 6,
     lifeMax = 0.45
   ): void {
-    for (let i = 0; i < count; i++) {
+    const budget = MAX_PARTICLES - this.particles.length;
+    if (budget <= 0) {
+      this.particles.splice(0, Math.min(count, 24));
+    }
+    const allowed = Math.min(count, MAX_PARTICLES - this.particles.length);
+    for (let i = 0; i < allowed; i++) {
       const a = Math.random() * Math.PI * 2;
       const spd = speedMin + Math.random() * (speedMax - speedMin);
       const maxLife = lifeMax * (0.65 + Math.random() * 0.55);
@@ -615,6 +810,9 @@ export class GameEngine {
   }
 
   private spawnText(x: number, y: number, text: string, color: string, scale = 1): void {
+    if (this.texts.length >= MAX_TEXTS) {
+      this.texts.shift();
+    }
     this.texts.push({
       x,
       y,
@@ -627,10 +825,58 @@ export class GameEngine {
     });
   }
 
+  private computeGuideHint(): GuideHint {
+    if (this.phase !== 'playing') {
+      return { step: 'none', text: '', shortText: '' };
+    }
+    if (this.partsCollected >= this.stage.targetParts) {
+      return {
+        step: 'extract',
+        text: '零件已集齐！沿绿色箭头冲进运输圈坚守登机',
+        shortText: '沿绿标冲进运输圈撤离',
+      };
+    }
+    const hasDroppedPart = this.loot.some((l) => l.kind === 'part');
+    const remain = Math.max(1, this.stage.targetParts - this.partsCollected);
+    if (hasDroppedPart) {
+      return {
+        step: 'collect',
+        text: `靠近金色零件自动吸附拾取（还需 ${remain} 件）`,
+        shortText: `拾取金色零件（还需 ${remain}）`,
+      };
+    }
+    const intact = this.beast.parts.filter((pt) => !pt.broken).length;
+    if (intact > 0) {
+      return {
+        step: 'break',
+        text: `绕侧集火巨兽金色发光护甲（剩余 ${intact} 处），按闪避躲红区`,
+        shortText: `击碎金色护甲（剩 ${intact} 处）`,
+      };
+    }
+    return {
+      step: 'break',
+      text: '护甲已全破！猛攻巨兽核心迫使其掉落额外零件',
+      shortText: '集火巨兽核心掉落零件',
+    };
+  }
+
   private update(dt: number): void {
     this.elapsed += dt;
     if (this.phase !== 'playing') {
       return;
+    }
+
+    if (this.stageIntroTimer > 0) {
+      this.stageIntroTimer = Math.max(0, this.stageIntroTimer - dt);
+    }
+    if (this.damageVignette > 0) {
+      this.damageVignette = Math.max(0, this.damageVignette - dt * 2.2);
+    }
+    if (this.comboTimer > 0) {
+      this.comboTimer = Math.max(0, this.comboTimer - dt);
+      if (this.comboTimer <= 0) {
+        this.comboCount = 0;
+      }
     }
 
     if (this.hitStopTimer > 0) {
@@ -676,25 +922,31 @@ export class GameEngine {
     }
   }
 
-  private findAutoAimAngle(): number {
-    let bestTarget: { x: number; y: number; score: number } | null = null;
+  private findAutoAimTarget(): LockTarget {
+    let best: (LockTarget & { score: number }) | null = null;
     for (const part of this.beast.parts) {
       if (part.broken) continue;
       const d = dist(this.player.x, this.player.y, part.worldX, part.worldY);
-      if (!bestTarget || d < bestTarget.score) {
-        bestTarget = { x: part.worldX, y: part.worldY, score: d };
+      if (!best || d < best.score) {
+        best = { x: part.worldX, y: part.worldY, radius: part.radius, name: part.name, isArmor: true, score: d };
       }
     }
     for (const drone of this.escorts) {
-      const d = dist(this.player.x, this.player.y, drone.x, drone.y) + 40;
-      if (!bestTarget || d < bestTarget.score) {
-        bestTarget = { x: drone.x, y: drone.y, score: d };
+      const d = dist(this.player.x, this.player.y, drone.x, drone.y) + 45;
+      if (!best || d < best.score) {
+        best = { x: drone.x, y: drone.y, radius: drone.radius, name: '护卫机', isArmor: false, score: d };
       }
     }
-    if (!bestTarget) {
-      bestTarget = { x: this.beast.x, y: this.beast.y, score: 0 };
+    if (!best) {
+      return {
+        x: this.beast.x,
+        y: this.beast.y,
+        radius: this.beast.radius * 0.72,
+        name: this.beast.name,
+        isArmor: false,
+      };
     }
-    return Math.atan2(bestTarget.y - this.player.y, bestTarget.x - this.player.x);
+    return best;
   }
 
   private updatePlayer(dt: number): void {
@@ -734,6 +986,7 @@ export class GameEngine {
         }
         p.stamina = Math.max(1, p.stamina - 6);
         this.spawnParticles(p.x, p.y, 10, '#f59e0b', 40, 140, 3, 6, 0.35);
+        this.spawnShockwave(p.x, p.y, 44, '#38bdf8', 3, 0.28);
         this.audio.play('dash_whoosh');
       }
     }
@@ -742,6 +995,15 @@ export class GameEngine {
       p.dashTimer = Math.max(0, p.dashTimer - dt);
       p.vx = p.dashDirX * 520;
       p.vy = p.dashDirY * 520;
+      if (this.afterimages.length < MAX_AFTERIMAGES) {
+        this.afterimages.push({
+          x: p.x,
+          y: p.y,
+          flip: Math.cos(p.aimAngle) < 0 ? -1 : 1,
+          life: 0.18,
+          maxLife: 0.18,
+        });
+      }
       if (Math.random() < 0.65) {
         this.spawnParticles(p.x, p.y, 1, '#fde68a', 10, 40, 3, 5, 0.2);
       }
@@ -763,21 +1025,32 @@ export class GameEngine {
     p.y = clamp(p.y + p.vy * dt, 44, this.stage.worldHeight - 44);
     this.resolveObstacles(p);
 
-    // Aim direction
+    // Aim direction arbitration (seamless mouse + keyboard + dual-mode touch)
     const keyFire = this.keys.has('Space') || this.keys.has('KeyJ');
-    if (Math.hypot(this.touchAimX, this.touchAimY) > 0.15) {
+    const hasManualTouchAim = Math.hypot(this.touchAimX, this.touchAimY) > 0.16;
+
+    if (hasManualTouchAim) {
       p.aimAngle = Math.atan2(this.touchAimY, this.touchAimX);
+      this.lockedTarget = null;
     } else if (this.touchFiring || keyFire) {
-      p.aimAngle = this.findAutoAimAngle();
-    } else if (this.mouseActive) {
-      const worldMouseX = this.camX + this.mouseScreenX;
-      const worldMouseY = this.camY + this.mouseScreenY;
+      const target = this.findAutoAimTarget();
+      this.lockedTarget = target;
+      p.aimAngle = Math.atan2(target.y - p.y, target.x - p.x);
+    } else if (this.aimMode === 'mouse') {
+      const worldMouseX = this.camX + this.mouseScreenX / this.viewScale;
+      const worldMouseY = this.camY + this.mouseScreenY / this.viewScale;
       p.aimAngle = Math.atan2(worldMouseY - p.y, worldMouseX - p.x);
-    } else if (mLen > 0.1) {
-      p.aimAngle = Math.atan2(my, mx);
+      this.lockedTarget = null;
+    } else {
+      const target = this.findAutoAimTarget();
+      this.lockedTarget = target;
+      if (mLen > 0.1) {
+        p.aimAngle = Math.atan2(my, mx);
+      } else {
+        p.aimAngle = Math.atan2(target.y - p.y, target.x - p.x);
+      }
     }
 
-    // Fire weapon
     const wantsFire = this.mouseDown || keyFire || this.touchFiring;
     if (wantsFire && p.fireCooldown <= 0) {
       this.firePlayerShot();
@@ -788,7 +1061,7 @@ export class GameEngine {
     const p = this.player;
     p.fireCooldown = 0.16;
     p.muzzleFlash = 0.08;
-    const spread = (Math.random() - 0.5) * 0.06;
+    const spread = (Math.random() - 0.5) * 0.055;
     const a = p.aimAngle + spread;
     const muzzleX = p.x + Math.cos(a) * 24;
     const muzzleY = p.y + Math.sin(a) * 24;
@@ -870,6 +1143,7 @@ export class GameEngine {
         b.behavior = 'charge';
         b.behaviorTimer = 0.92;
         this.addShake(5.5, 0.22);
+        this.spawnShockwave(b.x, b.y, 92, '#ef4444', 4, 0.32);
         this.audio.play('beast_cannon');
       }
     } else if (b.behavior === 'charge') {
@@ -879,11 +1153,10 @@ export class GameEngine {
       b.vy = b.chargeDirY * spd;
       b.x = clamp(b.x + b.vx * dt, 72, this.stage.worldWidth - 72);
       b.y = clamp(b.y + b.vy * dt, 72, this.stage.worldHeight - 72);
-      if (Math.random() < 0.7) {
+      if (Math.random() < 0.65) {
         this.spawnParticles(b.x, b.y, 2, '#d97706', 30, 110, 4, 7, 0.32);
       }
 
-      // Check rock crash for tactical stun!
       let crashedRock = false;
       for (const obs of this.obstacles) {
         if (dist(b.x, b.y, obs.x, obs.y) < b.radius * 0.75 + obs.radius) {
@@ -895,10 +1168,12 @@ export class GameEngine {
       if (crashedRock) {
         b.behavior = 'stagger';
         b.behaviorTimer = 1.35;
-        this.addShake(7, 0.28);
+        this.bumpCombo(2);
+        const pts = this.addScore(100, true);
+        this.addShake(7.5, 0.28);
+        this.spawnShockwave(b.x, b.y, 125, '#fbbf24', 5, 0.45);
         this.spawnParticles(b.x, b.y, 18, '#fbbf24', 80, 220, 3, 7, 0.5);
-        this.spawnText(b.x, b.y - 68, '撞岩晕眩! +100', '#fde047', 1.15);
-        this.addScore(100);
+        this.spawnText(b.x, b.y - 68, `撞岩晕眩! +${pts}`, '#fde047', 1.15);
         this.audio.play('part_break');
       } else if (b.behaviorTimer <= 0) {
         b.behavior = 'stalk';
@@ -915,7 +1190,6 @@ export class GameEngine {
         b.attackTimer = b.attackCooldown / rageMult;
       }
     } else {
-      // Stalk (moderate turn speed so player can flank rear/dorsal armor parts!)
       b.angle += angleDiff(b.angle, toPlayerAngle) * Math.min(1, dt * 1.55);
       const speed = b.moveSpeed * rageMult;
       const desiredDist = 210;
@@ -923,7 +1197,6 @@ export class GameEngine {
         b.vx = Math.cos(b.angle) * speed;
         b.vy = Math.sin(b.angle) * speed;
       } else {
-        // Strafe slowly so player can flank parts
         b.vx = Math.cos(b.angle + Math.PI * 0.5) * speed * 0.55;
         b.vy = Math.sin(b.angle + Math.PI * 0.5) * speed * 0.55;
       }
@@ -948,7 +1221,6 @@ export class GameEngine {
 
     this.syncBeastParts();
 
-    // Beast body contact damages player
     if (dist(p.x, p.y, b.x, b.y) < p.radius + b.radius * 0.84) {
       const dmg = b.behavior === 'charge' ? 26 : 16;
       this.damagePlayer(dmg, b.x, b.y);
@@ -980,6 +1252,7 @@ export class GameEngine {
       });
     }
     this.addShake(3.8, 0.16);
+    this.spawnShockwave(b.x, b.y, 100, '#fb7185', 3.5, 0.32);
     this.audio.play('beast_cannon');
   }
 
@@ -1043,11 +1316,10 @@ export class GameEngine {
         continue;
       }
 
-      // Obstacle block
       let blocked = false;
       for (const obs of this.obstacles) {
         if (dist(pr.x, pr.y, obs.x, obs.y) < obs.radius + pr.radius) {
-          this.spawnParticles(pr.x, pr.y, 5, '#cbd5e1', 40, 130, 2, 4, 0.22);
+          this.spawnParticles(pr.x, pr.y, 4, '#cbd5e1', 40, 120, 2, 4, 0.2);
           blocked = true;
           break;
         }
@@ -1060,7 +1332,6 @@ export class GameEngine {
       if (pr.fromPlayer) {
         let consumed = false;
 
-        // 1. Check individual intact armor parts first
         for (const part of this.beast.parts) {
           if (part.broken) continue;
           if (dist(pr.x, pr.y, part.worldX, part.worldY) <= part.radius + pr.radius) {
@@ -1070,21 +1341,22 @@ export class GameEngine {
           }
         }
 
-        // 2. Check escort drones
         if (!consumed) {
           for (let j = this.escorts.length - 1; j >= 0; j--) {
             const drone = this.escorts[j];
             if (dist(pr.x, pr.y, drone.x, drone.y) <= drone.radius + pr.radius) {
               drone.hp -= pr.damage;
               drone.hitFlash = 0.12;
-              this.spawnParticles(pr.x, pr.y, 7, '#fb923c', 50, 150, 2, 4, 0.25);
+              this.bumpCombo(1);
+              this.spawnParticles(pr.x, pr.y, 6, '#fb923c', 50, 145, 2, 4, 0.24);
               this.spawnText(drone.x, drone.y - 20, `-${pr.damage}`, '#fed7aa', 0.9);
-              this.addScore(15);
+              this.addScore(15, true);
               this.audio.play('armor_hit');
               if (drone.hp <= 0) {
-                this.spawnParticles(drone.x, drone.y, 18, '#f97316', 70, 220, 3, 7, 0.45);
-                this.spawnText(drone.x, drone.y - 28, '击毁护卫机 +120', '#fde047', 1.05);
-                this.addScore(120);
+                const killPts = this.addScore(120, true);
+                this.spawnShockwave(drone.x, drone.y, 68, '#fb923c', 4, 0.36);
+                this.spawnParticles(drone.x, drone.y, 16, '#f97316', 70, 220, 3, 7, 0.45);
+                this.spawnText(drone.x, drone.y - 28, `击毁护卫机 +${killPts}`, '#fde047', 1.05);
                 this.dropLoot(drone.x, drone.y, 'stamina', 18);
                 this.escorts.splice(j, 1);
                 this.audio.play('part_break');
@@ -1095,22 +1367,25 @@ export class GameEngine {
           }
         }
 
-        // 3. Check beast hull (slightly tighter core hitbox so flanking shots reach dorsal parts)
         if (!consumed && dist(pr.x, pr.y, this.beast.x, this.beast.y) <= this.beast.radius * 0.78 + pr.radius) {
           const intactParts = this.beast.parts.some((pt) => !pt.broken);
           const hullDmg = intactParts ? Math.round(pr.damage * 0.4) : pr.damage;
           this.beast.hullHp = Math.max(0, this.beast.hullHp - hullDmg);
           this.beast.hitFlash = 0.1;
+          if (!intactParts) {
+            this.bumpCombo(1);
+          }
           this.spawnParticles(pr.x, pr.y, 5, intactParts ? '#94a3b8' : '#f87171', 40, 120, 2, 4, 0.22);
           this.spawnText(pr.x, pr.y - 14, intactParts ? `-${hullDmg} 护甲减伤` : `-${hullDmg}`, intactParts ? '#cbd5e1' : '#fca5a5', 0.85);
-          this.addScore(intactParts ? 8 : 22);
+          this.addScore(intactParts ? 8 : 22, !intactParts);
           this.audio.play('metal_clink');
           if (this.beast.hullHp <= 0 && !intactParts) {
             this.beast.hullHp = this.beast.maxHullHp * 0.5;
             this.beast.behavior = 'stagger';
             this.beast.behaviorTimer = 1.6;
-            this.spawnText(this.beast.x, this.beast.y - 72, '巨兽重创硬直! +200', '#38bdf8', 1.2);
-            this.addScore(200);
+            const bonus = this.addScore(200, true);
+            this.spawnShockwave(this.beast.x, this.beast.y, 130, '#38bdf8', 5, 0.48);
+            this.spawnText(this.beast.x, this.beast.y - 72, `巨兽重创硬直! +${bonus}`, '#38bdf8', 1.2);
             this.dropLoot(this.beast.x, this.beast.y, 'part', 180);
             this.audio.play('beast_blast');
           }
@@ -1121,7 +1396,6 @@ export class GameEngine {
           this.projectiles.splice(i, 1);
         }
       } else {
-        // Enemy projectile vs player
         if (dist(pr.x, pr.y, this.player.x, this.player.y) <= this.player.radius + pr.radius) {
           this.damagePlayer(pr.damage, pr.x, pr.y);
           this.projectiles.splice(i, 1);
@@ -1133,19 +1407,23 @@ export class GameEngine {
   private hitArmorPart(part: ArmorPartState, dmg: number, hitX: number, hitY: number): void {
     part.hp = Math.max(0, part.hp - dmg);
     part.hitFlash = 0.13;
-    this.spawnParticles(hitX, hitY, 9, '#fbbf24', 60, 190, 2.5, 5, 0.28);
+    this.bumpCombo(1);
+    this.spawnParticles(hitX, hitY, 8, '#fbbf24', 60, 185, 2.5, 5, 0.26);
     this.spawnText(part.worldX, part.worldY - 22, `-${dmg}`, '#fde047', 0.95);
-    this.addScore(18);
+    this.addScore(18, true);
     this.audio.play('armor_hit');
 
     if (part.hp <= 0) {
       part.broken = true;
-      this.hitStopTimer = 0.04;
-      this.addShake(8, 0.3);
-      this.spawnParticles(part.worldX, part.worldY, 26, '#f59e0b', 90, 290, 3.5, 8, 0.58);
-      this.spawnParticles(part.worldX, part.worldY, 12, '#fef08a', 60, 200, 2.5, 6, 0.45);
-      this.spawnText(part.worldX, part.worldY - 36, `破坏 ${part.name}! +${part.scoreValue}`, '#4ade80', 1.25);
-      this.addScore(part.scoreValue);
+      this.bumpCombo(3);
+      this.hitStopTimer = 0.045;
+      this.addShake(8.5, 0.32);
+      this.spawnShockwave(part.worldX, part.worldY, 118, '#facc15', 5, 0.45);
+      this.spawnShockwave(part.worldX, part.worldY, 72, '#ffffff', 3, 0.26);
+      this.spawnParticles(part.worldX, part.worldY, 24, '#f59e0b', 90, 290, 3.5, 8, 0.56);
+      this.spawnParticles(part.worldX, part.worldY, 10, '#fef08a', 60, 200, 2.5, 6, 0.44);
+      const breakPts = this.addScore(part.scoreValue, true);
+      this.spawnText(part.worldX, part.worldY - 36, `破坏 ${part.name}! +${breakPts}`, '#4ade80', 1.25);
       this.beast.behavior = 'stagger';
       this.beast.behaviorTimer = 1.2;
       this.showBanner(`部位破坏：${part.name}！快拾取掉落零件`, 2.8);
@@ -1188,8 +1466,8 @@ export class GameEngine {
       item.vy *= Math.pow(0.06, dt);
 
       const d = dist(item.x, item.y, p.x, p.y);
-      if (d < 115) {
-        const pull = 340 * dt;
+      if (d < 120) {
+        const pull = 355 * dt;
         item.x += ((p.x - item.x) / Math.max(1, d)) * pull;
         item.y += ((p.y - item.y) / Math.max(1, d)) * pull;
       }
@@ -1197,12 +1475,14 @@ export class GameEngine {
       if (d < p.radius + item.radius + 6) {
         if (item.kind === 'part') {
           this.partsCollected += 1;
-          this.addScore(item.value);
+          const earned = this.addScore(item.value, true);
+          this.spawnShockwave(item.x, item.y, 58, '#fde047', 3.5, 0.34);
           this.spawnParticles(item.x, item.y, 14, '#fde047', 60, 180, 2.5, 5, 0.4);
-          this.spawnText(p.x, p.y - 30, `零件 +1 (+${item.value})`, '#fde047', 1.1);
+          this.spawnText(p.x, p.y - 30, `零件 +1 (+${earned})`, '#fde047', 1.1);
           this.audio.play('pickup_part');
           if (this.partsCollected >= this.stage.targetParts && !this.extractWasReady) {
             this.extractWasReady = true;
+            this.spawnShockwave(p.x, p.y, 120, '#4ade80', 4.5, 0.52);
             this.showBanner('零件达标！运输撤离点已激活，按绿标撤离！', 4.0);
             this.audio.play('extract_ready');
           }
@@ -1210,6 +1490,7 @@ export class GameEngine {
           const before = p.stamina;
           p.stamina = Math.min(p.maxStamina, p.stamina + item.value);
           const gained = Math.round(p.stamina - before);
+          this.spawnShockwave(item.x, item.y, 46, '#4ade80', 3, 0.3);
           this.spawnParticles(item.x, item.y, 10, '#4ade80', 50, 140, 2, 4, 0.35);
           this.spawnText(p.x, p.y - 26, `体力 +${gained}`, '#4ade80', 1.0);
           this.audio.play('loot_chime');
@@ -1258,13 +1539,17 @@ export class GameEngine {
     p.stamina = Math.max(0, p.stamina - amount);
     p.invulnTimer = 0.65;
     p.hitFlash = 0.25;
+    this.damageVignette = 1.0;
+    this.comboCount = 0;
+    this.comboTimer = 0;
 
     const a = Math.atan2(p.y - sourceY, p.x - sourceX);
     p.x = clamp(p.x + Math.cos(a) * 26, 44, this.stage.worldWidth - 44);
     p.y = clamp(p.y + Math.sin(a) * 26, 44, this.stage.worldHeight - 44);
     this.resolveObstacles(p);
 
-    this.addShake(7.5, 0.24);
+    this.addShake(8, 0.26);
+    this.spawnShockwave(p.x, p.y, 64, '#ef4444', 4, 0.34);
     this.spawnParticles(p.x, p.y, 16, '#ef4444', 60, 200, 3, 6, 0.4);
     this.spawnText(p.x, p.y - 30, `-${amount} 体力`, '#f87171', 1.15);
     this.audio.play('player_hit');
@@ -1281,7 +1566,7 @@ export class GameEngine {
     const staminaBonus = Math.round(this.player.stamina * 4);
     const extraPartsBonus = Math.max(0, this.partsCollected - this.stage.targetParts) * 180;
     this.stageBonus = timeBonus + staminaBonus + extraPartsBonus;
-    this.addScore(this.stageBonus);
+    this.addScore(this.stageBonus, false);
     this.phase = 'victory';
     this.clearInputs();
     this.audio.play('extract_win');
@@ -1308,6 +1593,22 @@ export class GameEngine {
         this.particles.splice(i, 1);
       }
     }
+    for (let i = this.shockwaves.length - 1; i >= 0; i--) {
+      const sw = this.shockwaves[i];
+      sw.life -= dt;
+      const progress = 1 - clamp(sw.life / sw.maxLife, 0, 1);
+      sw.radius = 10 + (sw.maxRadius - 10) * (1 - Math.pow(1 - progress, 2));
+      if (sw.life <= 0) {
+        this.shockwaves.splice(i, 1);
+      }
+    }
+    for (let i = this.afterimages.length - 1; i >= 0; i--) {
+      const af = this.afterimages[i];
+      af.life -= dt;
+      if (af.life <= 0) {
+        this.afterimages.splice(i, 1);
+      }
+    }
     for (let i = this.texts.length - 1; i >= 0; i--) {
       const t = this.texts[i];
       t.y += t.vy * dt;
@@ -1319,10 +1620,11 @@ export class GameEngine {
   }
 
   private updateCamera(dt: number): void {
-    const lookX = Math.cos(this.player.aimAngle) * 46;
-    const lookY = Math.sin(this.player.aimAngle) * 46;
-    const targetX = this.player.x + lookX - this.viewWidth * 0.5;
-    const targetY = this.player.y + lookY - this.viewHeight * 0.5;
+    const lookDist = this.viewScale < 0.85 ? 28 : 46;
+    const lookX = Math.cos(this.player.aimAngle) * lookDist;
+    const lookY = Math.sin(this.player.aimAngle) * lookDist;
+    const targetX = this.player.x + lookX - this.worldViewWidth * 0.5;
+    const targetY = this.player.y + lookY - this.worldViewHeight * 0.5;
     const t = Math.min(1, dt * 7.5);
     this.camX += (targetX - this.camX) * t;
     this.camY += (targetY - this.camY) * t;
@@ -1330,18 +1632,27 @@ export class GameEngine {
   }
 
   private clampCamera(): void {
-    const maxX = Math.max(0, this.stage.worldWidth - this.viewWidth);
-    const maxY = Math.max(0, this.stage.worldHeight - this.viewHeight);
-    if (this.stage.worldWidth <= this.viewWidth) {
-      this.camX = -(this.viewWidth - this.stage.worldWidth) * 0.5;
+    const maxX = Math.max(0, this.stage.worldWidth - this.worldViewWidth);
+    const maxY = Math.max(0, this.stage.worldHeight - this.worldViewHeight);
+    if (this.stage.worldWidth <= this.worldViewWidth) {
+      this.camX = -(this.worldViewWidth - this.stage.worldWidth) * 0.5;
     } else {
       this.camX = clamp(this.camX, 0, maxX);
     }
-    if (this.stage.worldHeight <= this.viewHeight) {
-      this.camY = -(this.viewHeight - this.stage.worldHeight) * 0.5;
+    if (this.stage.worldHeight <= this.worldViewHeight) {
+      this.camY = -(this.worldViewHeight - this.stage.worldHeight) * 0.5;
     } else {
       this.camY = clamp(this.camY, 0, maxY);
     }
+  }
+
+  private isInView(x: number, y: number, pad: number): boolean {
+    return (
+      x + pad >= this.camX &&
+      x - pad <= this.camX + this.worldViewWidth &&
+      y + pad >= this.camY &&
+      y - pad <= this.camY + this.worldViewHeight
+    );
   }
 
   private emitHud(): void {
@@ -1369,13 +1680,20 @@ export class GameEngine {
       statusBanner: this.statusBanner,
       isNewBest: this.isNewBest,
       stageBonus: this.stageBonus,
+      comboCount: this.comboCount,
+      comboMult: this.getComboMultiplier(),
+      comboTimerRatio: clamp(this.comboTimer / COMBO_WINDOW, 0, 1),
+      guideHint: this.computeGuideHint(),
+      aimMode: this.aimMode,
+      viewScale: this.viewScale,
+      perf: this.getPerfStats(),
     });
   }
 
   private render(): void {
     const ctx = this.ctx;
     ctx.save();
-    ctx.fillStyle = '#12161f';
+    ctx.fillStyle = '#0f141d';
     ctx.fillRect(0, 0, this.viewWidth, this.viewHeight);
 
     let sx = 0;
@@ -1385,44 +1703,82 @@ export class GameEngine {
       sy = (Math.random() - 0.5) * 2 * this.shakeMagnitude;
     }
 
+    ctx.scale(this.viewScale, this.viewScale);
     ctx.translate(Math.round(-this.camX + sx), Math.round(-this.camY + sy));
 
-    // 1. Terrain
+    // 1. Viewport-clipped Terrain Blit (avoids rasterizing offscreen world)
     if (this.terrainCanvas) {
-      ctx.drawImage(this.terrainCanvas, 0, 0);
+      const srcX = Math.max(0, Math.floor(this.camX - 16));
+      const srcY = Math.max(0, Math.floor(this.camY - 16));
+      const srcRight = Math.min(this.stage.worldWidth, Math.ceil(this.camX + this.worldViewWidth + 16));
+      const srcBottom = Math.min(this.stage.worldHeight, Math.ceil(this.camY + this.worldViewHeight + 16));
+      const srcW = srcRight - srcX;
+      const srcH = srcBottom - srcY;
+      if (srcW > 0 && srcH > 0) {
+        ctx.drawImage(this.terrainCanvas, srcX, srcY, srcW, srcH, srcX, srcY, srcW, srcH);
+      }
     }
 
     // 2. Extraction Transport Zone
     this.renderExtractionZone(ctx);
 
-    // 3. Cover Obstacles
+    // 3. Cover Obstacles (frustum-culled)
     for (const obs of this.obstacles) {
-      this.renderObstacle(ctx, obs);
+      if (this.isInView(obs.x, obs.y, obs.drawSize)) {
+        this.renderObstacle(ctx, obs);
+      }
     }
 
     // 4. Loot items
     for (const item of this.loot) {
-      this.renderLoot(ctx, item);
+      if (this.isInView(item.x, item.y, 48)) {
+        this.renderLoot(ctx, item);
+      }
     }
 
-    // 5. Beast & Telegraphs
+    // 5. Shockwave rings (ground layer)
+    for (const sw of this.shockwaves) {
+      if (!this.isInView(sw.x, sw.y, sw.maxRadius + 12)) continue;
+      const alpha = clamp(sw.life / sw.maxLife, 0, 1);
+      ctx.save();
+      ctx.globalAlpha = alpha * 0.88;
+      ctx.strokeStyle = sw.color;
+      ctx.lineWidth = sw.lineWidth * alpha;
+      ctx.beginPath();
+      ctx.arc(sw.x, sw.y, sw.radius, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // 6. Beast & Telegraphs
     this.renderBeast(ctx);
 
-    // 6. Escort Drones
+    // 7. Escort Drones
     for (const drone of this.escorts) {
-      this.renderEscort(ctx, drone);
+      if (this.isInView(drone.x, drone.y, 48)) {
+        this.renderEscort(ctx, drone);
+      }
     }
 
-    // 7. Player Hunter
+    // 8. Dash Afterimages & Player Hunter
+    this.renderAfterimages(ctx);
     this.renderPlayer(ctx);
 
-    // 8. Projectiles
-    for (const pr of this.projectiles) {
-      this.renderProjectile(ctx, pr);
+    // 9. Locked Target Tactical Reticle (when auto-aiming / touch-aiming)
+    if (this.phase === 'playing' && this.lockedTarget) {
+      this.renderLockedReticle(ctx, this.lockedTarget);
     }
 
-    // 9. Particles & Floating Combat Text
+    // 10. Projectiles (frustum-culled)
+    for (const pr of this.projectiles) {
+      if (this.isInView(pr.x, pr.y, 24)) {
+        this.renderProjectile(ctx, pr);
+      }
+    }
+
+    // 11. Particles & Floating Combat Text
     for (const pt of this.particles) {
+      if (!this.isInView(pt.x, pt.y, 14)) continue;
       const alpha = clamp(pt.life / pt.maxLife, 0, 1);
       ctx.globalAlpha = alpha;
       ctx.fillStyle = pt.color;
@@ -1433,12 +1789,13 @@ export class GameEngine {
     ctx.globalAlpha = 1;
 
     for (const t of this.texts) {
+      if (!this.isInView(t.x, t.y, 90)) continue;
       const alpha = clamp(t.life / t.maxLife, 0, 1);
       ctx.save();
       ctx.globalAlpha = alpha;
       ctx.font = `700 ${Math.round(14 * t.scale)}px "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif`;
       ctx.textAlign = 'center';
-      ctx.fillStyle = 'rgba(0,0,0,0.72)';
+      ctx.fillStyle = 'rgba(0,0,0,0.78)';
       ctx.fillText(t.text, t.x + 1, t.y + 1);
       ctx.fillStyle = t.color;
       ctx.fillText(t.text, t.x, t.y);
@@ -1447,13 +1804,161 @@ export class GameEngine {
 
     ctx.restore();
 
-    // 10. Screen-space overlays: Compass Arrow & Mouse Crosshair
+    // 12. Screen-space feedback & tactical overlays
     if (this.phase === 'playing') {
+      this.renderDamageVignette(ctx);
       this.renderScreenCompass(ctx);
-      if (this.mouseActive) {
+      this.renderMiniRadar(ctx);
+      if (this.stageIntroTimer > 0) {
+        this.renderStageIntro(ctx);
+      }
+      if (this.aimMode === 'mouse') {
         this.renderCrosshair(ctx);
       }
     }
+  }
+
+  private renderAfterimages(ctx: CanvasRenderingContext2D): void {
+    const img = this.assets.get('unit_player');
+    if (!img || this.afterimages.length === 0) return;
+    for (const af of this.afterimages) {
+      const alpha = clamp(af.life / af.maxLife, 0, 1) * 0.42;
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      ctx.translate(af.x, af.y);
+      ctx.scale(af.flip, 1);
+      ctx.drawImage(img, -30, -30, 60, 60);
+      ctx.restore();
+    }
+  }
+
+  private renderLockedReticle(ctx: CanvasRenderingContext2D, target: LockTarget): void {
+    const pulse = 0.5 + 0.5 * Math.sin(this.elapsed * 9);
+    const r = target.radius + 7 + pulse * 3;
+    ctx.save();
+    ctx.translate(target.x, target.y);
+    ctx.rotate(this.elapsed * 1.4);
+    ctx.strokeStyle = target.isArmor ? '#fde047' : '#38bdf8';
+    ctx.lineWidth = 2.2;
+    for (let i = 0; i < 4; i++) {
+      ctx.rotate(Math.PI * 0.5);
+      ctx.beginPath();
+      ctx.arc(0, 0, r, -0.35, 0.35);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  private renderDamageVignette(ctx: CanvasRenderingContext2D): void {
+    const lowStaminaAlpha =
+      this.player.stamina <= 30 ? (0.14 + 0.1 * Math.sin(this.elapsed * 6.5)) * (1 - this.player.stamina / 35) : 0;
+    const hitAlpha = this.damageVignette * 0.38;
+    const total = Math.min(0.55, Math.max(lowStaminaAlpha, hitAlpha));
+    if (total <= 0.01) return;
+
+    const cx = this.viewWidth * 0.5;
+    const cy = this.viewHeight * 0.5;
+    const outerR = Math.hypot(cx, cy);
+    const grad = ctx.createRadialGradient(cx, cy, outerR * 0.46, cx, cy, outerR);
+    grad.addColorStop(0, 'rgba(220, 38, 38, 0)');
+    grad.addColorStop(1, `rgba(220, 38, 38, ${total.toFixed(3)})`);
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, this.viewWidth, this.viewHeight);
+  }
+
+  private renderStageIntro(ctx: CanvasRenderingContext2D): void {
+    const t = this.stageIntroTimer;
+    const alpha = t > 1.55 ? clamp((1.9 - t) / 0.35, 0, 1) : t < 0.45 ? clamp(t / 0.45, 0, 1) : 1;
+    if (alpha <= 0.01) return;
+
+    const compact = this.viewHeight < 460 || this.viewWidth < 520;
+    const bandH = compact ? 54 : 68;
+    const cy = this.viewHeight * (compact ? 0.32 : 0.28);
+
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = 'rgba(11, 15, 24, 0.78)';
+    ctx.fillRect(0, cy - bandH * 0.5, this.viewWidth, bandH);
+    ctx.fillStyle = '#f59e0b';
+    ctx.fillRect(0, cy - bandH * 0.5, this.viewWidth, 2);
+    ctx.fillRect(0, cy + bandH * 0.5 - 2, this.viewWidth, 2);
+
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#fef08a';
+    ctx.font = `800 ${compact ? 17 : 22}px "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif`;
+    ctx.fillText(this.stage.name, this.viewWidth * 0.5, cy - (compact ? 3 : 4));
+
+    ctx.fillStyle = '#cbd5e1';
+    ctx.font = `600 ${compact ? 11 : 13}px "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif`;
+    ctx.fillText(
+      `目标：${this.beast.name}（${this.beast.title}）· 收集 ${this.stage.targetParts} 件零件撤离`,
+      this.viewWidth * 0.5,
+      cy + (compact ? 16 : 20)
+    );
+    ctx.restore();
+  }
+
+  private renderMiniRadar(ctx: CanvasRenderingContext2D): void {
+    const isShort = this.viewHeight < 460;
+    const isNarrow = this.viewWidth < 520;
+    const rw = isShort || isNarrow ? 84 : 112;
+    const rh = Math.round((rw * this.stage.worldHeight) / this.stage.worldWidth);
+    const rx = this.viewWidth - rw - 10;
+    const ry = isShort ? 48 : isNarrow ? 94 : 62;
+
+    const sx = rw / this.stage.worldWidth;
+    const sy = rh / this.stage.worldHeight;
+
+    ctx.save();
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.72)';
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.35)';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.roundRect(rx, ry, rw, rh, 8);
+    ctx.fill();
+    ctx.stroke();
+
+    // Obstacles
+    ctx.fillStyle = 'rgba(148, 163, 184, 0.35)';
+    for (const obs of this.obstacles) {
+      ctx.beginPath();
+      ctx.arc(rx + obs.x * sx, ry + obs.y * sy, 2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Extraction Zone
+    const ez = this.stage.extractZone;
+    const ready = this.partsCollected >= this.stage.targetParts;
+    ctx.strokeStyle = ready ? '#4ade80' : '#f59e0b';
+    ctx.fillStyle = ready ? 'rgba(74, 222, 128, 0.35)' : 'rgba(245, 158, 11, 0.25)';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.arc(rx + ez.x * sx, ry + ez.y * sy, 5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Dropped Parts
+    ctx.fillStyle = '#fde047';
+    for (const item of this.loot) {
+      if (item.kind !== 'part') continue;
+      ctx.beginPath();
+      ctx.arc(rx + item.x * sx, ry + item.y * sy, 2.8, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Beast
+    ctx.fillStyle = '#ef4444';
+    ctx.beginPath();
+    ctx.arc(rx + this.beast.x * sx, ry + this.beast.y * sy, 4.4, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Player
+    ctx.fillStyle = '#38bdf8';
+    ctx.beginPath();
+    ctx.arc(rx + this.player.x * sx, ry + this.player.y * sy, 3.2, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.restore();
   }
 
   private renderExtractionZone(ctx: CanvasRenderingContext2D): void {
@@ -1462,7 +1967,6 @@ export class GameEngine {
     const pulse = 0.5 + 0.5 * Math.sin(this.elapsed * 5.2);
 
     ctx.save();
-    // Outer ring
     ctx.beginPath();
     ctx.arc(ez.x, ez.y, ez.radius, 0, Math.PI * 2);
     ctx.fillStyle = ready ? `rgba(34, 197, 94, ${0.14 + pulse * 0.1})` : 'rgba(245, 158, 11, 0.1)';
@@ -1473,27 +1977,23 @@ export class GameEngine {
     ctx.stroke();
     ctx.setLineDash([]);
 
-    // Real sprite landing pad
     const padSprite = this.assets.get(ready ? 'struct_12' : 'struct_11');
     if (padSprite) {
       ctx.drawImage(padSprite, ez.x - 44, ez.y - 44, 88, 88);
     }
 
-    // Flanking beacon pylons
     const pylon = this.assets.get(ready ? 'struct_13' : 'struct_14');
     if (pylon) {
       ctx.drawImage(pylon, ez.x - 74, ez.y - 52, 42, 42);
       ctx.drawImage(pylon, ez.x + 32, ez.y - 52, 42, 42);
     }
 
-    // Parked Extraction Carrier
     const ship = this.assets.get('unit_dropship');
     if (ship) {
       const hoverY = ready ? Math.sin(this.elapsed * 4) * 4 : 0;
       ctx.drawImage(ship, ez.x - 28, ez.y - 84 + hoverY, 56, 56);
     }
 
-    // Boarding progress ring
     if (ready && this.extractProgress > 0) {
       ctx.beginPath();
       ctx.arc(ez.x, ez.y, ez.radius + 9, -Math.PI * 0.5, -Math.PI * 0.5 + Math.PI * 2 * this.extractProgress);
@@ -1502,7 +2002,6 @@ export class GameEngine {
       ctx.stroke();
     }
 
-    // Label
     ctx.font = '700 13px "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif';
     ctx.textAlign = 'center';
     const label = ready
@@ -1510,7 +2009,7 @@ export class GameEngine {
         ? `登机撤离 ${Math.round(this.extractProgress * 100)}%`
         : '撤离点已开启 · 进圈登机'
       : `撤离运输点 (需 ${this.partsCollected}/${this.stage.targetParts} 零件)`;
-    ctx.fillStyle = 'rgba(15, 23, 42, 0.8)';
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.84)';
     const w = Math.max(150, label.length * 11 + 16);
     ctx.fillRect(ez.x - w * 0.5, ez.y + ez.radius + 8, w, 24);
     ctx.fillStyle = ready ? '#86efac' : '#fde68a';
@@ -1536,10 +2035,9 @@ export class GameEngine {
     const bob = Math.sin(item.bobPhase) * 4;
     const isPart = item.kind === 'part';
     ctx.save();
-    // Beacon glow
     ctx.beginPath();
     ctx.arc(item.x, item.y, isPart ? 24 : 18, 0, Math.PI * 2);
-    ctx.fillStyle = isPart ? 'rgba(250, 204, 21, 0.24)' : 'rgba(74, 222, 128, 0.22)';
+    ctx.fillStyle = isPart ? 'rgba(250, 204, 21, 0.26)' : 'rgba(74, 222, 128, 0.22)';
     ctx.fill();
     ctx.strokeStyle = isPart ? '#facc15' : '#4ade80';
     ctx.lineWidth = 2;
@@ -1561,13 +2059,12 @@ export class GameEngine {
     const b = this.beast;
     ctx.save();
 
-    // Attack telegraphs on ground
     if (b.behavior === 'telegraph_charge') {
       const progress = clamp(1 - b.behaviorTimer / 0.85, 0, 1);
       ctx.save();
       ctx.translate(b.x, b.y);
       ctx.rotate(b.angle);
-      ctx.fillStyle = `rgba(239, 68, 68, ${0.14 + progress * 0.2})`;
+      ctx.fillStyle = `rgba(239, 68, 68, ${0.14 + progress * 0.22})`;
       ctx.fillRect(0, -b.radius * 0.8, 330, b.radius * 1.6);
       ctx.strokeStyle = '#ef4444';
       ctx.lineWidth = 2.5;
@@ -1592,13 +2089,11 @@ export class GameEngine {
       ctx.setLineDash([]);
     }
 
-    // Contact shadow
     ctx.fillStyle = 'rgba(0, 0, 0, 0.36)';
     ctx.beginPath();
     ctx.ellipse(b.x, b.y + 18, b.radius * 1.18, b.radius * 0.88, 0, 0, Math.PI * 2);
     ctx.fill();
 
-    // Articulated Chassis using real sprites
     ctx.save();
     ctx.translate(b.x, b.y);
     const jitter = b.behavior === 'telegraph_charge' ? (Math.random() - 0.5) * 4 : 0;
@@ -1626,12 +2121,10 @@ export class GameEngine {
     }
     ctx.restore();
 
-    // Breakable Armor Parts (rendered in world coords with crisp target rings & HP bars)
     for (const part of b.parts) {
       ctx.save();
       ctx.translate(part.worldX, part.worldY);
       if (part.broken) {
-        // Scorched broken mount socket
         ctx.fillStyle = 'rgba(15, 23, 42, 0.72)';
         ctx.beginPath();
         ctx.arc(0, 0, 15, 0, Math.PI * 2);
@@ -1640,7 +2133,6 @@ export class GameEngine {
         ctx.lineWidth = 2;
         ctx.stroke();
       } else {
-        // Highlight ring so player instantly knows these are breakable weak/armor zones
         const glow = 0.5 + 0.5 * Math.sin(this.elapsed * 6 + part.offsetX);
         ctx.beginPath();
         ctx.arc(0, 0, part.radius + 3, 0, Math.PI * 2);
@@ -1662,7 +2154,6 @@ export class GameEngine {
         }
         ctx.rotate(-(b.angle + Math.PI * 0.5));
 
-        // Part HP bar
         const bw = 44;
         const bh = 6;
         const ratio = clamp(part.hp / part.maxHp, 0, 1);
@@ -1674,12 +2165,11 @@ export class GameEngine {
       ctx.restore();
     }
 
-    // Beast title tag above head
     const intact = b.parts.filter((pt) => !pt.broken).length;
     ctx.font = '700 13px "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif';
     ctx.textAlign = 'center';
     const tag = b.behavior === 'stagger' ? `${b.name} [硬直!]` : `${b.name} · 护甲 ${intact}/${b.parts.length}`;
-    ctx.fillStyle = 'rgba(15, 23, 42, 0.82)';
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.84)';
     const tw = tag.length * 10 + 18;
     ctx.fillRect(b.x - tw * 0.5, b.y - b.radius - 36, tw, 22);
     ctx.fillStyle = intact > 0 ? '#fde68a' : '#86efac';
@@ -1708,7 +2198,6 @@ export class GameEngine {
     }
     ctx.rotate(-d.angle);
 
-    // HP bar
     const ratio = clamp(d.hp / d.maxHp, 0, 1);
     ctx.fillStyle = 'rgba(15, 23, 42, 0.8)';
     ctx.fillRect(-18, -28, 36, 5);
@@ -1722,16 +2211,14 @@ export class GameEngine {
     ctx.save();
     ctx.translate(p.x, p.y);
 
-    // Shadow
     ctx.fillStyle = 'rgba(0, 0, 0, 0.34)';
     ctx.beginPath();
     ctx.ellipse(0, 12, 18, 10, 0, 0, Math.PI * 2);
     ctx.fill();
 
-    // Aim laser sight line
     ctx.save();
     ctx.rotate(p.aimAngle);
-    ctx.strokeStyle = 'rgba(56, 189, 248, 0.34)';
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.36)';
     ctx.lineWidth = 2;
     ctx.setLineDash([8, 8]);
     ctx.beginPath();
@@ -1748,19 +2235,16 @@ export class GameEngine {
     }
     ctx.restore();
 
-    // Blink on invulnerability
     if (p.invulnTimer > 0 && Math.floor(this.elapsed * 20) % 2 === 0 && p.dashTimer <= 0) {
       ctx.globalAlpha = 0.55;
     }
 
-    // Subtle tactical footing ring for instant player readability
     ctx.beginPath();
     ctx.arc(0, 0, 22, 0, Math.PI * 2);
     ctx.strokeStyle = p.dashTimer > 0 ? '#fde047' : 'rgba(56, 189, 248, 0.55)';
     ctx.lineWidth = 2;
     ctx.stroke();
 
-    // Real Hunter Sprite
     const img = this.assets.get('unit_player');
     if (img) {
       ctx.save();
@@ -1798,16 +2282,34 @@ export class GameEngine {
 
   private renderScreenCompass(ctx: CanvasRenderingContext2D): void {
     const ready = this.partsCollected >= this.stage.targetParts;
-    const targetX = ready ? this.stage.extractZone.x : this.beast.x;
-    const targetY = ready ? this.stage.extractZone.y : this.beast.y;
-    const screenX = targetX - this.camX;
-    const screenY = targetY - this.camY;
+    let targetX = this.beast.x;
+    let targetY = this.beast.y;
+    let kind: 'extract' | 'part' | 'beast' = 'beast';
 
-    const margin = 52;
+    if (ready) {
+      targetX = this.stage.extractZone.x;
+      targetY = this.stage.extractZone.y;
+      kind = 'extract';
+    } else {
+      const nearestPart = this.loot
+        .filter((l) => l.kind === 'part')
+        .sort((a, b) => dist(this.player.x, this.player.y, a.x, a.y) - dist(this.player.x, this.player.y, b.x, b.y))[0];
+      if (nearestPart) {
+        targetX = nearestPart.x;
+        targetY = nearestPart.y;
+        kind = 'part';
+      }
+    }
+
+    const screenX = (targetX - this.camX) * this.viewScale;
+    const screenY = (targetY - this.camY) * this.viewScale;
+
+    const margin = 48;
+    const topSafe = this.viewHeight < 460 ? 54 : 84;
     if (
       screenX >= margin &&
       screenX <= this.viewWidth - margin &&
-      screenY >= margin + 40 &&
+      screenY >= topSafe &&
       screenY <= this.viewHeight - margin
     ) {
       return;
@@ -1816,17 +2318,25 @@ export class GameEngine {
     const cx = this.viewWidth * 0.5;
     const cy = this.viewHeight * 0.5;
     const a = Math.atan2(screenY - cy, screenX - cx);
-    const rx = this.viewWidth * 0.5 - 42;
-    const ry = this.viewHeight * 0.5 - 86;
-    const ix = cx + Math.cos(a) * rx;
-    const iy = clamp(cy + Math.sin(a) * ry, 86, this.viewHeight - 96);
+    const rx = this.viewWidth * 0.5 - 38;
+    const ry = this.viewHeight * 0.5 - (this.viewHeight < 460 ? 54 : 84);
+    const ix = clamp(cx + Math.cos(a) * rx, 34, this.viewWidth - 34);
+    const iy = clamp(cy + Math.sin(a) * ry, topSafe, this.viewHeight - (this.viewHeight < 460 ? 52 : 96));
     const meters = Math.round(dist(this.player.x, this.player.y, targetX, targetY) / 10);
+
+    const fillColor =
+      kind === 'extract'
+        ? 'rgba(22, 163, 74, 0.94)'
+        : kind === 'part'
+        ? 'rgba(202, 138, 4, 0.94)'
+        : 'rgba(217, 119, 6, 0.9)';
+    const labelPrefix = kind === 'extract' ? '撤离' : kind === 'part' ? '零件' : '巨兽';
 
     ctx.save();
     ctx.translate(ix, iy);
-    ctx.fillStyle = ready ? 'rgba(22, 163, 74, 0.92)' : 'rgba(217, 119, 6, 0.9)';
+    ctx.fillStyle = fillColor;
     ctx.beginPath();
-    ctx.arc(0, 0, 22, 0, Math.PI * 2);
+    ctx.arc(0, 0, 20, 0, Math.PI * 2);
     ctx.fill();
     ctx.strokeStyle = '#ffffff';
     ctx.lineWidth = 2;
@@ -1835,18 +2345,20 @@ export class GameEngine {
     ctx.rotate(a);
     ctx.fillStyle = '#ffffff';
     ctx.beginPath();
-    ctx.moveTo(12, 0);
-    ctx.lineTo(-7, -7);
-    ctx.lineTo(-4, 0);
-    ctx.lineTo(-7, 7);
+    ctx.moveTo(11, 0);
+    ctx.lineTo(-6, -6);
+    ctx.lineTo(-3, 0);
+    ctx.lineTo(-6, 6);
     ctx.closePath();
     ctx.fill();
     ctx.rotate(-a);
 
     ctx.font = '700 11px "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif';
     ctx.textAlign = 'center';
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.82)';
+    ctx.fillRect(-30, 23, 60, 16);
     ctx.fillStyle = '#ffffff';
-    ctx.fillText(`${ready ? '撤离' : '巨兽'} ${meters}m`, 0, 35);
+    ctx.fillText(`${labelPrefix} ${meters}m`, 0, 35);
     ctx.restore();
   }
 

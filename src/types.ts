@@ -2,6 +2,8 @@ export type GamePhase = 'title' | 'playing' | 'paused' | 'victory' | 'defeat';
 
 export type FailReason = 'stamina' | 'timeout' | null;
 
+export type AimMode = 'mouse' | 'auto' | 'touch';
+
 export interface Vec2 {
   x: number;
   y: number;
@@ -161,6 +163,25 @@ export interface Particle {
   drag: number;
 }
 
+export interface Shockwave {
+  x: number;
+  y: number;
+  radius: number;
+  maxRadius: number;
+  life: number;
+  maxLife: number;
+  color: string;
+  lineWidth: number;
+}
+
+export interface Afterimage {
+  x: number;
+  y: number;
+  flip: number;
+  life: number;
+  maxLife: number;
+}
+
 export interface FloatingText {
   x: number;
   y: number;
@@ -170,6 +191,20 @@ export interface FloatingText {
   life: number;
   maxLife: number;
   scale: number;
+}
+
+export interface PerfStats {
+  fps: number;
+  avgFrameMs: number;
+  maxFrameMs: number;
+  longFrames: number;
+  samples: number;
+}
+
+export interface GuideHint {
+  step: 'break' | 'collect' | 'extract' | 'none';
+  text: string;
+  shortText: string;
 }
 
 export interface StageConfig {
@@ -217,4 +252,11 @@ export interface HudSnapshot {
   statusBanner: string;
   isNewBest: boolean;
   stageBonus: number;
+  comboCount: number;
+  comboMult: number;
+  comboTimerRatio: number;
+  guideHint: GuideHint;
+  aimMode: AimMode;
+  viewScale: number;
+  perf: PerfStats;
 }

@@ -3,10 +3,16 @@ import { AssetStore } from './assets';
 import { SfxBank } from './audio';
 import { GameEngine } from './engine';
 import { STAGES } from './stages';
-import { loadProgress, markGuideSeen, saveBestScore, saveStageClear } from './storage';
+import {
+  loadProgress,
+  markGuideSeen,
+  saveBestScore,
+  saveStageClear,
+  setLiveHintsDismissed,
+} from './storage';
 import type { HudSnapshot } from './types';
 
-export const APP_VERSION = '0.2.0-p1';
+export const APP_VERSION = '0.3.0-p2';
 
 async function bootstrap(): Promise<void> {
   const root = document.getElementById('app');
@@ -14,8 +20,12 @@ async function bootstrap(): Promise<void> {
 
   let progress = loadProgress();
   let selectedStage = 0;
-  let lastSavedPhase: string = 'title';
+  let lastSavedPhase = 'title';
+  let guideOpen = false;
   let guideReturnToPlaying = false;
+  let stageBusy = false;
+  let lastScoreRendered = 0;
+  let scorePopTimer = 0;
 
   const sfx = new SfxBank();
 
@@ -27,10 +37,14 @@ async function bootstrap(): Promise<void> {
         <div class="hud-pill stage-pill" title="当前猎区">
           <span id="hudStage">第一猎区</span>
         </div>
-        <div class="hud-pill" title="本局得分">
+        <div id="scorePill" class="hud-pill" title="本局得分">
           <img src="./assets/icons/trophy.png" alt="" />
           <span class="hud-label">得分</span>
           <span id="score">0</span>
+        </div>
+        <div id="comboPill" class="hud-pill combo-pill hidden" title="连续命中倍率">
+          <img src="./assets/icons/medal1.png" alt="" />
+          <span id="comboText">x1.0</span>
         </div>
         <div class="hud-pill" title="历史最高分">
           <img src="./assets/icons/star.png" alt="" />
@@ -51,9 +65,10 @@ async function bootstrap(): Promise<void> {
 
       <div class="hud-group">
         <div class="stamina-wrap" title="猎手体力">
+          <img src="./assets/icons/power.png" alt="" />
           <span class="hud-label">体力</span>
           <div class="stamina-bar"><div id="staminaFill" class="stamina-fill"></div></div>
-          <span id="stamina" style="font-size:12px;font-weight:800;">100</span>
+          <span id="stamina" class="stamina-val">100</span>
         </div>
         <div id="timerPill" class="hud-pill" title="撤离倒计时">
           <img src="./assets/icons/warning.png" alt="" />
@@ -65,7 +80,7 @@ async function bootstrap(): Promise<void> {
         <button id="btnMute" class="icon-btn" type="button" title="静音开关 (M)" aria-label="静音" aria-pressed="${sfx.isMuted() ? 'true' : 'false'}">
           <img id="muteIcon" src="./assets/icons/${sfx.isMuted() ? 'audioOff' : 'audioOn'}.png" alt="音效" />
         </button>
-        <button id="btnHudRestart" class="icon-btn" type="button" title="重开本关" aria-label="重开">
+        <button id="btnHudRestart" class="icon-btn" type="button" title="重开本关 (R)" aria-label="重开">
           <img src="./assets/icons/return.png" alt="重开" />
         </button>
       </div>
@@ -73,18 +88,28 @@ async function bootstrap(): Promise<void> {
 
     <div id="banner" class="banner hidden"></div>
 
+    <div id="liveGuide" class="live-guide hidden" role="status" aria-live="polite">
+      <img id="liveGuideIcon" class="guide-icon" src="./assets/icons/target.png" alt="" />
+      <span id="liveGuideText" class="live-guide-text"></span>
+      <button id="btnLiveGuideClose" class="live-guide-close" type="button" title="关闭实时提示" aria-label="关闭提示">
+        <img src="./assets/icons/cross.png" alt="关闭" />
+      </button>
+    </div>
+
     <div id="touchControls" class="touch-controls">
       <div id="joyBase" class="joy-base" aria-label="移动摇杆">
         <div id="joyKnob" class="joy-knob"></div>
       </div>
       <div class="touch-actions">
-        <button id="btnDash" class="touch-btn dash" type="button">
+        <button id="btnDash" class="touch-btn dash" type="button" aria-label="翻滚闪避">
+          <span id="dashRing" class="dash-ring"></span>
           <img src="./assets/icons/fastForward.png" alt="" />
           <span>闪避</span>
         </button>
-        <button id="btnFire" class="touch-btn fire" type="button">
+        <button id="btnFire" class="touch-btn fire" type="button" aria-label="按住锁定射击或拖动瞄准">
+          <span id="fireAimDot" class="fire-aim-dot"></span>
           <img src="./assets/icons/target.png" alt="" />
-          <span>射击</span>
+          <span id="fireLabel">射击</span>
         </button>
       </div>
     </div>
@@ -113,7 +138,7 @@ async function bootstrap(): Promise<void> {
         <div id="stageGrid" class="stage-grid" role="group" aria-label="选择猎区"></div>
 
         <div class="controls-note">
-          <strong>操作：</strong>WASD/方向键移动，鼠标瞄准左键或空格键射击，Shift/右键翻滚闪避，P 暂停，M 静音；手机端提供左下摇杆与右下射击/闪避键。
+          <strong>操作：</strong>WASD/方向键移动，鼠标瞄准左键或空格键锁射，Shift/右键闪避，P 暂停，M 静音；触屏支持左下摇杆 + 右下按住锁射（滑动可手动瞄准）与闪避键。
         </div>
 
         <div class="btn-row">
@@ -137,15 +162,15 @@ async function bootstrap(): Promise<void> {
       <div class="card">
         <div class="badge-row">
           <span class="badge"><img src="./assets/icons/information.png" alt="" />15 秒狩猎简报</span>
-          <span class="ver-tag">核心三步</span>
+          <span class="ver-tag">核心三步 · 可随时关闭</span>
         </div>
         <h2>如何在巨骨猎场成功撤离？</h2>
-        <p class="subtitle">不要硬抗正面！绕侧集火金色发光护甲，诱使巨兽撞岩还能触发硬直加分。</p>
+        <p class="subtitle">绕侧集火金色发光护甲叠连击倍率，诱使巨兽撞岩触发硬直加分！</p>
         <div class="loop-grid">
           <div class="loop-item">
             <img src="./assets/sprites/struct/scifiStructure_15.png" alt="护甲部位" />
             <strong>1. 击碎发光护甲</strong>
-            <span>锁定巨兽两侧与背脊发光部位集火破坏</span>
+            <span>绕侧锁定巨兽金色护甲部位集火破甲</span>
           </div>
           <div class="loop-item">
             <img src="./assets/sprites/env/scifiEnvironment_08.png" alt="巨兽零件" />
@@ -160,12 +185,16 @@ async function bootstrap(): Promise<void> {
         </div>
         <div class="controls-note">
           <strong>失利条件：</strong>体力归零或倒计时归零即失败。<br />
-          <strong>实用技巧：</strong>按 <strong>Shift / 闪避键</strong> 可穿过巨兽冲锋红区，诱其撞上岩石掩体可造成晕眩硬直！
+          <strong>触屏与键鼠技巧：</strong>按住<strong>射击键</strong>自动锁射，在射击键上滑动可手动精准瞄准；按 <strong>Shift / 闪避键</strong> 穿越红区，诱巨兽撞岩晕眩！
         </div>
         <div class="btn-row">
           <button id="btnGuideClose" class="btn btn-primary" type="button">
             <img src="./assets/icons/checkmark.png" alt="" />
             <span>明白，开始行动</span>
+          </button>
+          <button id="btnToggleHints" class="btn btn-secondary" type="button" style="flex:0 1 auto;">
+            <img src="./assets/icons/wrench.png" alt="" />
+            <span id="toggleHintsText">${progress.liveHintsDismissed ? '开启局内提示' : '关闭局内提示'}</span>
           </button>
         </div>
       </div>
@@ -264,13 +293,20 @@ async function bootstrap(): Promise<void> {
   const hudEl = document.getElementById('hud') as HTMLElement;
   const hudStageEl = document.getElementById('hudStage') as HTMLElement;
   const bannerEl = document.getElementById('banner') as HTMLElement;
+  const liveGuideEl = document.getElementById('liveGuide') as HTMLElement;
+  const liveGuideIcon = document.getElementById('liveGuideIcon') as HTMLImageElement;
+  const liveGuideText = document.getElementById('liveGuideText') as HTMLElement;
+  const btnLiveGuideClose = document.getElementById('btnLiveGuideClose') as HTMLButtonElement;
   const touchEl = document.getElementById('touchControls') as HTMLElement;
   const titleOverlay = document.getElementById('titleOverlay') as HTMLElement;
   const guideOverlay = document.getElementById('guideOverlay') as HTMLElement;
   const pauseOverlay = document.getElementById('pauseOverlay') as HTMLElement;
   const resultOverlay = document.getElementById('resultOverlay') as HTMLElement;
 
+  const scorePill = document.getElementById('scorePill') as HTMLElement;
   const scoreEl = document.getElementById('score') as HTMLElement;
+  const comboPill = document.getElementById('comboPill') as HTMLElement;
+  const comboText = document.getElementById('comboText') as HTMLElement;
   const bestScoreEl = document.getElementById('bestScore') as HTMLElement;
   const titleBestScoreEl = document.getElementById('titleBestScore') as HTMLElement;
   const partsEl = document.getElementById('parts') as HTMLElement;
@@ -308,6 +344,8 @@ async function bootstrap(): Promise<void> {
   const titleMuteText = document.getElementById('titleMuteText') as HTMLElement;
   const btnTitleGuide = document.getElementById('btnTitleGuide') as HTMLButtonElement;
   const btnGuideClose = document.getElementById('btnGuideClose') as HTMLButtonElement;
+  const btnToggleHints = document.getElementById('btnToggleHints') as HTMLButtonElement;
+  const toggleHintsText = document.getElementById('toggleHintsText') as HTMLElement;
 
   const btnResume = document.getElementById('btnResume') as HTMLButtonElement;
   const btnPauseRestart = document.getElementById('btnPauseRestart') as HTMLButtonElement;
@@ -316,6 +354,29 @@ async function bootstrap(): Promise<void> {
   const pauseMuteText = document.getElementById('pauseMuteText') as HTMLElement;
   const btnPauseGuide = document.getElementById('btnPauseGuide') as HTMLButtonElement;
   const btnPauseTitle = document.getElementById('btnPauseTitle') as HTMLButtonElement;
+
+  const joyBase = document.getElementById('joyBase') as HTMLElement;
+  const joyKnob = document.getElementById('joyKnob') as HTMLElement;
+  const btnFire = document.getElementById('btnFire') as HTMLButtonElement;
+  const fireAimDot = document.getElementById('fireAimDot') as HTMLElement;
+  const fireLabel = document.getElementById('fireLabel') as HTMLElement;
+  const btnDash = document.getElementById('btnDash') as HTMLButtonElement;
+  const dashRing = document.getElementById('dashRing') as HTMLElement;
+
+  let joyPointerId: number | null = null;
+  let firePointerId: number | null = null;
+
+  const resetTouchVisuals = (): void => {
+    joyPointerId = null;
+    firePointerId = null;
+    joyBase.classList.remove('engaged');
+    joyKnob.style.transform = 'translate(0px, 0px)';
+    btnFire.classList.remove('engaged', 'manual-aim');
+    fireAimDot.style.transform = 'translate(0px, 0px)';
+    fireLabel.textContent = '射击';
+    engine.setTouchMove(0, 0);
+    engine.setTouchFire(false);
+  };
 
   const syncMuteButtons = (): void => {
     const muted = sfx.isMuted();
@@ -327,6 +388,10 @@ async function bootstrap(): Promise<void> {
     titleMuteText.textContent = muted ? '已静音' : '音效开';
     pauseMuteIcon.src = iconSrc;
     pauseMuteText.textContent = muted ? '开启音效' : '静音';
+  };
+
+  const syncHintToggleLabel = (): void => {
+    toggleHintsText.textContent = progress.liveHintsDismissed ? '开启局内提示' : '关闭局内提示';
   };
 
   const renderStageSelector = (): void => {
@@ -361,24 +426,65 @@ async function bootstrap(): Promise<void> {
   const assets = new AssetStore();
 
   let hasTouchUsed = false;
-  const shouldShowTouch = (): boolean =>
-    window.innerWidth <= 900 || hasTouchUsed || window.matchMedia('(pointer: coarse)').matches;
+  const isCompactViewport = (): boolean => window.innerWidth <= 900 || window.innerHeight <= 460;
+  const shouldShowTouch = (): boolean => isCompactViewport() || hasTouchUsed;
+
   window.addEventListener(
     'touchstart',
     () => {
-      hasTouchUsed = true;
-      touchEl.classList.toggle('active', engine.getPhase() === 'playing');
+      if (!hasTouchUsed) {
+        hasTouchUsed = true;
+        touchEl.classList.toggle('active', engine.getPhase() === 'playing' && !guideOpen);
+      }
     },
     { passive: true }
   );
 
+  window.addEventListener('pointerdown', (e) => {
+    if (e.pointerType === 'mouse' && hasTouchUsed && !isCompactViewport()) {
+      hasTouchUsed = false;
+      touchEl.classList.remove('active');
+    }
+  });
+
+  // DOM diff cache to avoid redundant style recalculations during gameplay
+  const domCache = {
+    stage: '',
+    score: '',
+    best: '',
+    parts: '',
+    beastParts: '',
+    stamina: '',
+    stamWidth: '',
+    timer: '',
+    banner: '',
+    combo: '',
+    guideStep: '',
+    guideText: '',
+    dashPct: '',
+  };
+
+  const syncOverlays = (phase: HudSnapshot['phase']): void => {
+    const inMatch = phase === 'playing' || phase === 'paused';
+    const isResult = phase === 'victory' || phase === 'defeat';
+    hudEl.classList.toggle('hidden', !inMatch);
+    guideOverlay.classList.toggle('hidden', !guideOpen);
+    titleOverlay.classList.toggle('hidden', guideOpen || phase !== 'title');
+    pauseOverlay.classList.toggle('hidden', guideOpen || phase !== 'paused');
+    resultOverlay.classList.toggle('hidden', guideOpen || !isResult);
+    touchEl.classList.toggle('active', phase === 'playing' && !guideOpen && shouldShowTouch());
+    if (phase !== 'playing' || guideOpen) {
+      if (joyPointerId !== null || firePointerId !== null) {
+        resetTouchVisuals();
+      }
+    }
+  };
+
   const syncHud = (hud: HudSnapshot): void => {
-    // Persist high score immediately whenever exceeded
     if (hud.score > progress.bestScore) {
       progress.bestScore = saveBestScore(hud.score);
     }
 
-    // Persist stage clear once on transition to victory
     if (hud.phase === 'victory' && lastSavedPhase !== 'victory') {
       const st = STAGES[hud.stageIndex];
       progress = saveStageClear(st.id, hud.score);
@@ -389,45 +495,129 @@ async function bootstrap(): Promise<void> {
     lastSavedPhase = hud.phase;
 
     const displayedBest = Math.max(progress.bestScore, hud.bestScore);
-    hudStageEl.textContent = hud.stageName.split(' · ')[0] ?? hud.stageName;
-    scoreEl.textContent = String(hud.score);
-    bestScoreEl.textContent = String(displayedBest);
-    titleBestScoreEl.textContent = String(displayedBest);
+    const stageShort = hud.stageName.split(' · ')[0] ?? hud.stageName;
+    if (domCache.stage !== stageShort) {
+      domCache.stage = stageShort;
+      hudStageEl.textContent = stageShort;
+    }
 
-    partsEl.textContent = `${hud.partsCollected}/${hud.partsTarget}`;
+    const scoreStr = String(hud.score);
+    if (domCache.score !== scoreStr) {
+      domCache.score = scoreStr;
+      scoreEl.textContent = scoreStr;
+      if (hud.score > lastScoreRendered && hud.phase === 'playing') {
+        scorePill.classList.add('score-pop');
+        window.clearTimeout(scorePopTimer);
+        scorePopTimer = window.setTimeout(() => scorePill.classList.remove('score-pop'), 150);
+      }
+      lastScoreRendered = hud.score;
+    }
+
+    const bestStr = String(displayedBest);
+    if (domCache.best !== bestStr) {
+      domCache.best = bestStr;
+      bestScoreEl.textContent = bestStr;
+      titleBestScoreEl.textContent = bestStr;
+    }
+
+    if (hud.comboCount >= 2 && hud.phase === 'playing') {
+      const cText = `${hud.comboCount}连击 · x${hud.comboMult.toFixed(hud.comboMult % 1 === 0 ? 1 : 2)}`;
+      if (domCache.combo !== cText) {
+        domCache.combo = cText;
+        comboText.textContent = cText;
+      }
+      comboPill.classList.remove('hidden');
+      comboPill.classList.toggle('hot', hud.comboMult >= 1.5);
+    } else if (domCache.combo !== '') {
+      domCache.combo = '';
+      comboPill.classList.add('hidden');
+    }
+
+    const partsStr = `${hud.partsCollected}/${hud.partsTarget}`;
+    if (domCache.parts !== partsStr) {
+      domCache.parts = partsStr;
+      partsEl.textContent = partsStr;
+    }
     partsPill.classList.toggle('highlight', hud.extractReady);
-    beastPartsEl.textContent = `${hud.partsTotal - hud.partsBroken}/${hud.partsTotal}`;
 
-    const stamPct = Math.max(0, Math.min(100, (hud.stamina / hud.maxStamina) * 100));
-    staminaFill.style.width = `${stamPct}%`;
+    const bpStr = `${hud.partsTotal - hud.partsBroken}/${hud.partsTotal}`;
+    if (domCache.beastParts !== bpStr) {
+      domCache.beastParts = bpStr;
+      beastPartsEl.textContent = bpStr;
+    }
+
+    const stamPct = `${Math.max(0, Math.min(100, Math.round((hud.stamina / hud.maxStamina) * 100)))}%`;
+    if (domCache.stamWidth !== stamPct) {
+      domCache.stamWidth = stamPct;
+      staminaFill.style.width = stamPct;
+    }
     staminaFill.classList.toggle('low', hud.stamina <= 30);
-    staminaEl.textContent = String(hud.stamina);
 
-    timerEl.textContent = `${hud.timeLeft.toFixed(1)}s`;
+    const stamStr = String(hud.stamina);
+    if (domCache.stamina !== stamStr) {
+      domCache.stamina = stamStr;
+      staminaEl.textContent = stamStr;
+    }
+
+    const timerStr = `${hud.timeLeft.toFixed(1)}s`;
+    if (domCache.timer !== timerStr) {
+      domCache.timer = timerStr;
+      timerEl.textContent = timerStr;
+    }
     timerPill.classList.toggle('danger', hud.timeLeft <= 15);
 
-    if (hud.statusBanner && hud.phase === 'playing') {
-      bannerEl.textContent = hud.statusBanner;
+    const dashPct = `${Math.round(hud.dashReadyRatio * 100)}%`;
+    if (domCache.dashPct !== dashPct) {
+      domCache.dashPct = dashPct;
+      dashRing.style.setProperty('--dash-pct', dashPct);
+      btnDash.classList.toggle('cooling', hud.dashReadyRatio < 0.99);
+    }
+
+    const showBanner = Boolean(hud.statusBanner && hud.phase === 'playing');
+    if (showBanner) {
+      if (domCache.banner !== hud.statusBanner) {
+        domCache.banner = hud.statusBanner;
+        bannerEl.textContent = hud.statusBanner;
+      }
       bannerEl.classList.remove('hidden');
-    } else {
+    } else if (domCache.banner !== '') {
+      domCache.banner = '';
       bannerEl.classList.add('hidden');
     }
 
-    const inMatch = hud.phase === 'playing' || hud.phase === 'paused';
-    const guideOpen = !guideOverlay.classList.contains('hidden');
-    hudEl.classList.toggle('hidden', !inMatch);
-    touchEl.classList.toggle('active', hud.phase === 'playing' && !guideOpen && shouldShowTouch());
-    titleOverlay.classList.toggle('hidden', hud.phase !== 'title' || guideOpen);
+    // Live dismissible contextual guide pill
+    const showGuidePill =
+      hud.phase === 'playing' && !guideOpen && !progress.liveHintsDismissed && hud.guideHint.step !== 'none';
+    liveGuideEl.classList.toggle('hidden', !showGuidePill);
+    if (showGuidePill) {
+      const compactScreen = window.innerWidth <= 520 || window.innerHeight <= 460;
+      const hintStr = compactScreen ? hud.guideHint.shortText : hud.guideHint.text;
+      if (domCache.guideText !== hintStr) {
+        domCache.guideText = hintStr;
+        liveGuideText.textContent = hintStr;
+      }
+      if (domCache.guideStep !== hud.guideHint.step) {
+        domCache.guideStep = hud.guideHint.step;
+        liveGuideEl.classList.remove('step-break', 'step-collect', 'step-extract');
+        liveGuideEl.classList.add(`step-${hud.guideHint.step}`);
+        liveGuideIcon.src =
+          hud.guideHint.step === 'extract'
+            ? './assets/icons/exitRight.png'
+            : hud.guideHint.step === 'collect'
+            ? './assets/icons/gear.png'
+            : './assets/icons/target.png';
+      }
+    }
 
-    pauseOverlay.classList.toggle('hidden', hud.phase !== 'paused' || guideOpen);
+    syncOverlays(hud.phase);
+
     if (hud.phase === 'paused') {
       pauseStageTag.textContent = hud.stageName;
       pauseScoreEl.textContent = String(hud.score);
-      pausePartsEl.textContent = `${hud.partsCollected}/${hud.partsTarget}`;
+      pausePartsEl.textContent = partsStr;
     }
 
     const isResult = hud.phase === 'victory' || hud.phase === 'defeat';
-    resultOverlay.classList.toggle('hidden', !isResult);
     if (isResult) {
       newBestBadge.classList.toggle('hidden', !hud.isNewBest);
       if (hud.phase === 'victory') {
@@ -460,49 +650,72 @@ async function bootstrap(): Promise<void> {
 
   engine.startLoop();
 
-  // Auto-pause on background tab switch or window blur
+  // Auto-pause & input cleanup on background tab switch or window blur
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden && engine.getPhase() === 'playing') {
-      engine.pause();
+    if (document.hidden) {
+      resetTouchVisuals();
+      engine.clearAllInputs();
+      if (engine.getPhase() === 'playing') {
+        engine.pause();
+      }
     }
   });
   window.addEventListener('blur', () => {
+    resetTouchVisuals();
+    engine.clearAllInputs();
     if (engine.getPhase() === 'playing') {
       engine.pause();
     }
   });
 
-  // Global Mute hotkey (M)
+  // Centralized Keyboard Shortcuts (prevents overlay conflicts)
   window.addEventListener('keydown', (e) => {
+    if (e.repeat) return;
     if (e.code === 'KeyM') {
       sfx.toggleMute();
       syncMuteButtons();
+      return;
+    }
+    if (guideOpen) {
+      if (e.code === 'Escape' || e.code === 'Enter' || e.code === 'Space') {
+        e.preventDefault();
+        closeGuide();
+      }
+      return;
+    }
+    if (e.code === 'KeyP' || e.code === 'Escape') {
+      if (engine.getPhase() === 'playing' || engine.getPhase() === 'paused') {
+        engine.togglePause();
+      }
+      return;
+    }
+    if (e.code === 'KeyR' && (engine.getPhase() === 'victory' || engine.getPhase() === 'defeat')) {
+      sfx.unlock();
+      engine.restartCurrentRun();
     }
   });
 
   window.addEventListener('resize', () => {
     engine.resize();
-    touchEl.classList.toggle(
-      'active',
-      engine.getPhase() === 'playing' && guideOverlay.classList.contains('hidden') && shouldShowTouch()
-    );
+    resetTouchVisuals();
+    syncOverlays(engine.getPhase());
   });
 
   const openGuide = (fromPlaying: boolean): void => {
     guideReturnToPlaying = fromPlaying;
+    guideOpen = true;
     if (fromPlaying && engine.getPhase() === 'playing') {
       engine.pause();
     }
-    guideOverlay.classList.remove('hidden');
-    titleOverlay.classList.add('hidden');
-    pauseOverlay.classList.add('hidden');
-    touchEl.classList.remove('active');
+    syncHintToggleLabel();
+    syncOverlays(engine.getPhase());
   };
 
   const closeGuide = (): void => {
+    if (!guideOpen) return;
     markGuideSeen();
     progress.guideSeen = true;
-    guideOverlay.classList.add('hidden');
+    guideOpen = false;
     sfx.unlock();
     sfx.play('ui_confirm');
     if (guideReturnToPlaying) {
@@ -510,24 +723,33 @@ async function bootstrap(): Promise<void> {
       if (engine.getPhase() === 'paused') {
         engine.resume();
       } else {
-        void engine.startStage(selectedStage, false);
+        void launchStage(selectedStage, false, false);
       }
-    } else if (engine.getPhase() === 'title') {
-      titleOverlay.classList.remove('hidden');
-    } else if (engine.getPhase() === 'paused') {
-      pauseOverlay.classList.remove('hidden');
+    } else {
+      syncOverlays(engine.getPhase());
+    }
+  };
+
+  const launchStage = async (stageIdx: number, keepScore: boolean, showFirstGuide: boolean): Promise<void> => {
+    if (stageBusy) return;
+    stageBusy = true;
+    btnStart.disabled = true;
+    btnNextStage.disabled = true;
+    try {
+      const ok = await engine.startStage(stageIdx, keepScore);
+      if (ok && showFirstGuide && !progress.guideSeen) {
+        openGuide(true);
+      }
+    } finally {
+      stageBusy = false;
+      btnStart.disabled = false;
+      btnNextStage.disabled = false;
     }
   };
 
   btnStart.addEventListener('click', () => {
     sfx.unlock();
-    if (!progress.guideSeen) {
-      void engine.startStage(selectedStage, false).then(() => {
-        openGuide(true);
-      });
-    } else {
-      void engine.startStage(selectedStage, false);
-    }
+    void launchStage(selectedStage, false, true);
   });
 
   btnTitleGuide.addEventListener('click', () => {
@@ -538,32 +760,59 @@ async function bootstrap(): Promise<void> {
 
   btnGuideClose.addEventListener('click', closeGuide);
 
+  btnToggleHints.addEventListener('click', () => {
+    sfx.unlock();
+    sfx.play('ui_click');
+    progress.liveHintsDismissed = !progress.liveHintsDismissed;
+    setLiveHintsDismissed(progress.liveHintsDismissed);
+    syncHintToggleLabel();
+  });
+
+  btnLiveGuideClose.addEventListener('click', () => {
+    sfx.unlock();
+    sfx.play('ui_click');
+    progress.liveHintsDismissed = true;
+    setLiveHintsDismissed(true);
+    liveGuideEl.classList.add('hidden');
+    syncHintToggleLabel();
+  });
+
   btnNextStage.addEventListener('click', () => {
     sfx.unlock();
     const nextIdx = Math.min(STAGES.length - 1, engine.getStageIndex() + 1);
     selectedStage = nextIdx;
     renderStageSelector();
-    void engine.startStage(nextIdx, true);
+    void launchStage(nextIdx, true, false);
   });
 
-  btnRestart.addEventListener('click', () => {
+  const safeRestart = (): void => {
+    if (stageBusy) return;
     sfx.unlock();
+    guideOpen = false;
+    guideReturnToPlaying = false;
+    resetTouchVisuals();
     engine.restartCurrentRun();
-  });
+  };
 
-  btnHudRestart.addEventListener('click', () => {
-    sfx.unlock();
-    engine.restartCurrentRun();
-  });
+  btnRestart.addEventListener('click', safeRestart);
+  btnHudRestart.addEventListener('click', safeRestart);
+  btnPauseRestart.addEventListener('click', safeRestart);
 
-  btnTitle.addEventListener('click', () => {
+  const goTitle = (): void => {
     sfx.unlock();
     sfx.play('ui_click');
+    guideOpen = false;
+    guideReturnToPlaying = false;
+    resetTouchVisuals();
     engine.returnToTitle();
     renderStageSelector();
-  });
+  };
+
+  btnTitle.addEventListener('click', goTitle);
+  btnPauseTitle.addEventListener('click', goTitle);
 
   btnPause.addEventListener('click', () => {
+    if (guideOpen) return;
     sfx.unlock();
     engine.togglePause();
   });
@@ -573,22 +822,10 @@ async function bootstrap(): Promise<void> {
     engine.resume();
   });
 
-  btnPauseRestart.addEventListener('click', () => {
-    sfx.unlock();
-    engine.restartCurrentRun();
-  });
-
   btnPauseGuide.addEventListener('click', () => {
     sfx.unlock();
     sfx.play('ui_click');
     openGuide(false);
-  });
-
-  btnPauseTitle.addEventListener('click', () => {
-    sfx.unlock();
-    sfx.play('ui_click');
-    engine.returnToTitle();
-    renderStageSelector();
   });
 
   const handleMuteClick = (): void => {
@@ -600,14 +837,18 @@ async function bootstrap(): Promise<void> {
   btnTitleMute.addEventListener('click', handleMuteClick);
   btnPauseMute.addEventListener('click', handleMuteClick);
 
-  // Virtual Joystick (Pointer Events)
-  const joyBase = document.getElementById('joyBase') as HTMLElement;
-  const joyKnob = document.getElementById('joyKnob') as HTMLElement;
-  let joyPointerId: number | null = null;
-  const maxJoyDist = 36;
+  // Canvas direct touch tap to orient aim when not touching buttons
+  canvas.addEventListener('pointerdown', (e) => {
+    if (e.pointerType !== 'touch' || engine.getPhase() !== 'playing') return;
+    hasTouchUsed = true;
+    const rect = canvas.getBoundingClientRect();
+    engine.aimAtScreen(e.clientX - rect.left, e.clientY - rect.top);
+  });
 
+  // Virtual Joystick (Multi-touch isolated Pointer Events)
   const updateJoy = (clientX: number, clientY: number): void => {
     const rect = joyBase.getBoundingClientRect();
+    const maxJoyDist = Math.max(24, rect.width * 0.34);
     const cx = rect.left + rect.width * 0.5;
     const cy = rect.top + rect.height * 0.5;
     let dx = clientX - cx;
@@ -622,9 +863,16 @@ async function bootstrap(): Promise<void> {
   };
 
   joyBase.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    if (joyPointerId !== null) return;
     sfx.unlock();
     joyPointerId = e.pointerId;
-    joyBase.setPointerCapture(e.pointerId);
+    joyBase.classList.add('engaged');
+    try {
+      joyBase.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore synthetic events without active pointer capture
+    }
     updateJoy(e.clientX, e.clientY);
   });
 
@@ -636,23 +884,85 @@ async function bootstrap(): Promise<void> {
   const endJoy = (e: PointerEvent): void => {
     if (e.pointerId !== joyPointerId) return;
     joyPointerId = null;
+    joyBase.classList.remove('engaged');
     joyKnob.style.transform = 'translate(0px, 0px)';
     engine.setTouchMove(0, 0);
   };
   joyBase.addEventListener('pointerup', endJoy);
   joyBase.addEventListener('pointercancel', endJoy);
+  joyBase.addEventListener('lostpointercapture', () => {
+    if (joyPointerId !== null) {
+      joyPointerId = null;
+      joyBase.classList.remove('engaged');
+      joyKnob.style.transform = 'translate(0px, 0px)';
+      engine.setTouchMove(0, 0);
+    }
+  });
 
-  const btnFire = document.getElementById('btnFire') as HTMLButtonElement;
-  const btnDash = document.getElementById('btnDash') as HTMLButtonElement;
+  // Dual-mode Touch Fire Button (hold = auto-lock, drag > 12px = manual twin-stick aim)
+  const updateFireDrag = (clientX: number, clientY: number): void => {
+    const rect = btnFire.getBoundingClientRect();
+    const cx = rect.left + rect.width * 0.5;
+    const cy = rect.top + rect.height * 0.5;
+    const dx = clientX - cx;
+    const dy = clientY - cy;
+    const d = Math.hypot(dx, dy);
+    const maxR = Math.max(22, rect.width * 0.42);
+    if (d > 12) {
+      const clamped = Math.min(d, maxR);
+      const nx = dx / d;
+      const ny = dy / d;
+      btnFire.classList.add('manual-aim');
+      fireAimDot.style.transform = `translate(${nx * clamped * 0.72}px, ${ny * clamped * 0.72}px)`;
+      fireLabel.textContent = '瞄准';
+      engine.setTouchFire(true, nx, ny);
+    } else {
+      btnFire.classList.remove('manual-aim');
+      fireAimDot.style.transform = 'translate(0px, 0px)';
+      fireLabel.textContent = '锁射';
+      engine.setTouchFire(true, 0, 0);
+    }
+  };
 
   btnFire.addEventListener('pointerdown', (e) => {
     e.preventDefault();
+    if (firePointerId !== null) return;
     sfx.unlock();
-    btnFire.setPointerCapture(e.pointerId);
-    engine.setTouchFire(true);
+    firePointerId = e.pointerId;
+    btnFire.classList.add('engaged');
+    fireLabel.textContent = '锁射';
+    try {
+      btnFire.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore synthetic events
+    }
+    engine.setTouchFire(true, 0, 0);
   });
-  btnFire.addEventListener('pointerup', () => engine.setTouchFire(false));
-  btnFire.addEventListener('pointercancel', () => engine.setTouchFire(false));
+
+  btnFire.addEventListener('pointermove', (e) => {
+    if (e.pointerId !== firePointerId) return;
+    updateFireDrag(e.clientX, e.clientY);
+  });
+
+  const endFire = (e: PointerEvent): void => {
+    if (e.pointerId !== firePointerId) return;
+    firePointerId = null;
+    btnFire.classList.remove('engaged', 'manual-aim');
+    fireAimDot.style.transform = 'translate(0px, 0px)';
+    fireLabel.textContent = '射击';
+    engine.setTouchFire(false);
+  };
+  btnFire.addEventListener('pointerup', endFire);
+  btnFire.addEventListener('pointercancel', endFire);
+  btnFire.addEventListener('lostpointercapture', () => {
+    if (firePointerId !== null) {
+      firePointerId = null;
+      btnFire.classList.remove('engaged', 'manual-aim');
+      fireAimDot.style.transform = 'translate(0px, 0px)';
+      fireLabel.textContent = '射击';
+      engine.setTouchFire(false);
+    }
+  });
 
   btnDash.addEventListener('pointerdown', (e) => {
     e.preventDefault();
