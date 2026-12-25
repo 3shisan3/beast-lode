@@ -2,12 +2,14 @@
   "id": "beast-lode",
   "name": "巨骨猎场",
   "phase": "P0",
-  "milestone": "项目初始化",
-  "repo": "",
-  "url": "",
-  "deploy_status": "local",
-  "next_step": "P0 可玩骨架",
+  "milestone": "项目初始化完成，Pages 已开；待 P0 可玩骨架",
+  "repo": "https://github.com/3shisan3/beast-lode",
+  "url": "https://3shisan3.github.io/beast-lode/",
+  "deploy_status": "live",
+  "next_step": "P0 交付物1：核心循环（移动+瞄准射击巨兽→部位破坏即时反馈）",
   "blocked": false,
   "blocked_reason": "",
-  "updated_at": "2026-12-25"
+  "updated_at": "2026-12-25T12:58:29+08:00",
+  "workload": "L",
+  "lane_reason": "命中 0.0 第3条（素材约0.86MB>300KB 需分包懒加载）与第4条（运行时总量约1.0MB>1MB）；实测素材清单见 PLAN.md"
 }
