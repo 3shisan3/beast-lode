@@ -1,0 +1,39 @@
+{
+  "mode": "p1",
+  "url": "http://127.0.0.1:62407/index.html",
+  "checks": {
+    "title_visible": true,
+    "first_run_guide_shown": true,
+    "hunt_score": 1650,
+    "parts_broken": 3,
+    "parts_collected": 3,
+    "victory_phase": "victory",
+    "victory_score": 3839,
+    "play_seconds": 9.1,
+    "restart_from_victory": {
+      "phase": "playing",
+      "score": 0,
+      "partsCollected": 0,
+      "stamina": 100
+    },
+    "pause_mute_visibility": "PASS",
+    "defeat_phase": "defeat",
+    "defeat_stamina": 0,
+    "restart_from_defeat": "PASS",
+    "best_score_persisted": 3839,
+    "stages_count": 4,
+    "stage4_loaded": {
+      "partsTarget": 6,
+      "phase": "playing"
+    },
+    "mobile_390_overflow": {
+      "scrollWidth": 390,
+      "innerWidth": 390,
+      "pass": true
+    },
+    "mobile_touch_visible": true
+  },
+  "console_errors": [],
+  "external_requests": [],
+  "passed": true
+}

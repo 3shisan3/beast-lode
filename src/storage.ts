@@ -1,0 +1,71 @@
+const BEST_KEY = 'beast_lode_best_v1';
+const PROGRESS_KEY = 'beast_lode_progress_v1';
+const GUIDE_KEY = 'beast_lode_guide_seen_v1';
+
+export interface SavedProgress {
+  bestScore: number;
+  clearedStages: Record<string, number>; // stageId -> best score on that stage
+  guideSeen: boolean;
+}
+
+export function loadProgress(): SavedProgress {
+  let bestScore = 0;
+  let clearedStages: Record<string, number> = {};
+  let guideSeen = false;
+
+  try {
+    const rawBest = localStorage.getItem(BEST_KEY);
+    if (rawBest) {
+      const parsed = Number.parseInt(rawBest, 10);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        bestScore = parsed;
+      }
+    }
+    const rawProg = localStorage.getItem(PROGRESS_KEY);
+    if (rawProg) {
+      const obj = JSON.parse(rawProg) as { clearedStages?: Record<string, number> };
+      if (obj && typeof obj.clearedStages === 'object' && obj.clearedStages !== null) {
+        clearedStages = obj.clearedStages;
+      }
+    }
+    guideSeen = localStorage.getItem(GUIDE_KEY) === '1';
+  } catch {
+    // Ignore storage access errors in restricted modes
+  }
+
+  return { bestScore, clearedStages, guideSeen };
+}
+
+export function saveBestScore(score: number): number {
+  const clean = Math.max(0, Math.floor(score));
+  const current = loadProgress().bestScore;
+  const next = Math.max(current, clean);
+  try {
+    localStorage.setItem(BEST_KEY, String(next));
+  } catch {
+    // Ignore storage errors
+  }
+  return next;
+}
+
+export function saveStageClear(stageId: string, score: number): SavedProgress {
+  const prog = loadProgress();
+  const clean = Math.max(0, Math.floor(score));
+  prog.bestScore = Math.max(prog.bestScore, clean);
+  prog.clearedStages[stageId] = Math.max(prog.clearedStages[stageId] ?? 0, clean);
+  try {
+    localStorage.setItem(BEST_KEY, String(prog.bestScore));
+    localStorage.setItem(PROGRESS_KEY, JSON.stringify({ clearedStages: prog.clearedStages }));
+  } catch {
+    // Ignore storage errors
+  }
+  return prog;
+}
+
+export function markGuideSeen(): void {
+  try {
+    localStorage.setItem(GUIDE_KEY, '1');
+  } catch {
+    // Ignore storage errors
+  }
+}

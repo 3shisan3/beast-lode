@@ -92,15 +92,17 @@ def run_verify(mode="p0"):
             page.click("#btnStart")
             page.wait_for_timeout(400)
             get_state = lambda: page.evaluate("window.__BEAST_LODE__.getDebugSnapshot()")
-            st0 = get_state()
-            assert st0["phase"] == "playing", f"Expected playing, got {st0}"
 
-            # If P1 onboarding modal is present, dismiss it cleanly
+            # If P1 onboarding modal is present, verify & dismiss it cleanly
             guide_close = page.locator("#btnGuideClose")
             if guide_close.count() > 0 and guide_close.is_visible():
+                report["checks"]["first_run_guide_shown"] = True
                 page.screenshot(path=str(SCRATCH_DIR / f"{mode}_guide_desktop.png"))
                 guide_close.click()
-                page.wait_for_timeout(250)
+                page.wait_for_timeout(300)
+
+            st0 = get_state()
+            assert st0["phase"] == "playing", f"Expected playing, got {st0}"
 
             # Continuous play: flank intact armor parts, collect dropped parts, then extract!
             shot_taken = False
@@ -277,7 +279,7 @@ def run_verify(mode="p0"):
             assert st_re2["phase"] == "playing" and st_re2["score"] == 0 and st_re2["stamina"] == 100
             report["checks"]["restart_from_defeat"] = "PASS"
 
-            # Test Persistence on reload (P1)
+            # Test Persistence & 4 Stages on reload (P1)
             if mode == "p1":
                 best_before = page.evaluate("localStorage.getItem('beast_lode_best_v1')")
                 page.reload(wait_until="networkidle")
@@ -286,12 +288,18 @@ def run_verify(mode="p0"):
                 assert best_before is not None and int(best_before) > 0 and best_before == best_after, f"Best score did not persist: {best_before} vs {best_after}"
                 report["checks"]["best_score_persisted"] = int(best_after)
 
-                # Verify 4 stages selectable
-                stage_btns = page.locator(".stage-btn").count()
-                assert stage_btns == 4, f"Expected 4 stages, got {stage_btns}"
-                report["checks"]["stages_count"] = stage_btns
+                # Verify 4 stages selectable and launch Stage 4 (Frostsalt Sanctum) to test lazy biome bundle & 6 parts + 3 escorts!
+                stage_btns = page.locator(".stage-btn")
+                assert stage_btns.count() == 4, f"Expected 4 stages, got {stage_btns.count()}"
+                report["checks"]["stages_count"] = stage_btns.count()
+                stage_btns.nth(3).click()
+                page.wait_for_timeout(150)
                 page.click("#btnStart")
-                page.wait_for_timeout(300)
+                page.wait_for_timeout(450)
+                st4 = get_state()
+                assert st4["phase"] == "playing" and st4["partsTarget"] == 6, f"Stage 4 did not launch properly: {st4}"
+                page.screenshot(path=str(SCRATCH_DIR / f"{mode}_stage4_desktop.png"))
+                report["checks"]["stage4_loaded"] = {"partsTarget": st4["partsTarget"], "phase": st4["phase"]}
 
             # Mobile 390x844 Touch & Overflow Verification
             page.set_viewport_size({"width": 390, "height": 844})
